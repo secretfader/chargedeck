@@ -214,6 +214,15 @@ final class AgentController: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([stateURL])
     }
 
+    /// Re-read the file now.
+    ///
+    /// Called whenever anything is about to show the state, because the file
+    /// watcher below cannot be relied on. Reading a small JSON file is cheap
+    /// and certain, and certain beats clever here.
+    func reload() {
+        state = SharedStore.load()
+    }
+
     /// Watch the shared file and push the widget forward when it changes.
     ///
     /// Without this the widget would only update on its own timeline, which
@@ -265,28 +274,38 @@ final class AgentController: ObservableObject {
 /// owner turns off. So this is a bare icon when idle, and grows a percentage
 /// only while something is actually charging.
 struct MenuBarLabel: View {
-    let state: ChargerState?
     let running: Bool
 
-    private var channel: ChargerState.Channel? {
-        state?.busyChannels.first
+    var body: some View {
+        // Re-read on a schedule of SwiftUI's own, rather than relying on
+        // something telling the app the file changed. The label showed
+        // whatever the state had been when the app launched, for hours,
+        // because the file watcher behind that notification never fired.
+        TimelineView(.periodic(from: .now, by: 10)) { _ in
+            let state = SharedStore.load()
+            content(for: state)
+        }
     }
 
-    private var symbol: String {
+    @ViewBuilder
+    private func content(for state: ChargerState?) -> some View {
+        let channel = state?.busyChannels.first
+        HStack(spacing: 3) {
+            Image(systemName: symbol(state: state, channel: channel))
+            if let channel, let percent = channel.socPercent {
+                // Named, because a bare percentage on a dual charger does not
+                // say which half of it is being talked about.
+                Text("\(channel.label) \(percent)%")
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+            }
+        }
+    }
+
+    private func symbol(state: ChargerState?, channel: ChargerState.Channel?) -> String {
         guard running else { return "bolt.slash" }
         guard let state, !state.isStale() else { return "bolt.badge.clock" }
         guard let channel else { return "bolt" }
         return StatusInk.symbol(for: channel.activity)
-    }
-
-    var body: some View {
-        HStack(spacing: 3) {
-            Image(systemName: symbol)
-            if let channel, let percent = channel.socPercent {
-                Text("\(percent)%")
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-            }
-        }
     }
 }
 
@@ -400,6 +419,12 @@ struct MenuContent: View {
         }
         .padding(14)
         .frame(width: 320)
+        .onAppear { agent.reload() }
+        .onReceive(
+            Timer.publish(every: 5, on: .main, in: .common).autoconnect()
+        ) { _ in
+            agent.reload()
+        }
     }
 
     private var header: some View {
@@ -547,7 +572,7 @@ struct ChargedeckApp: App {
         MenuBarExtra(isInserted: $agent.showMenuBarIcon) {
             MenuContent(agent: agent)
         } label: {
-            MenuBarLabel(state: agent.state, running: agent.running)
+            MenuBarLabel(running: agent.running)
         }
         .menuBarExtraStyle(.window)
     }

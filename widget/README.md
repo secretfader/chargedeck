@@ -30,10 +30,16 @@ nothing can place a widget on your desktop on your behalf.
 
 ## The Menu Bar
 
-The icon stays a bare bolt while nothing is happening, and grows a percentage
-only while something is actually charging. A menu bar item that shouts during
-the ninety nine percent of the day when the charger is idle is one you end up
-turning off.
+The icon stays a bare bolt while nothing is happening, and grows a channel and
+a percentage, like `A 43%`, only while something is actually charging. A menu
+bar item that shouts during the ninety nine percent of the day when the charger
+is idle is one you end up turning off. The channel letter is there because a
+bare percentage on a dual charger doesn't say which half it means.
+
+It re-reads the file every ten seconds on SwiftUI's own schedule rather than
+waiting to be told the file changed. The file watcher that was supposed to do
+the telling never fires in this app, and the symptom was a menu bar frozen on
+whatever the charge happened to be when the app launched.
 
 The dropdown shows both channels, the supply voltage, and a switch for the
 agent. Settings live under the disclosure triangle:
