@@ -183,13 +183,48 @@ impl Reassembler {
             let Some(stated) = self.buffer.get(3) else {
                 break;
             };
-            let total = usize::from(*stated) + OVERHEAD;
-            if self.buffer.len() < total {
+            let need = usize::from(*stated) + OVERHEAD;
+            let Some((frame, consumed)) = self.unstuff(need) else {
                 break;
-            }
-            frames.push(self.buffer.drain(..total).collect());
+            };
+            self.buffer.drain(..consumed);
+            frames.push(frame);
         }
         frames
+    }
+
+    /// Take `need` unstuffed bytes off the front of the buffer.
+    ///
+    /// Returns the clean frame and how many wire bytes it took, or nothing if
+    /// the buffer does not hold a whole frame yet.
+    ///
+    /// The charger doubles any `A5` after the first, exactly as the app does
+    /// when it builds a frame. This was missed at first because the vendor's
+    /// own reader does not undo it either, and it only bites when a payload
+    /// byte happens to be `A5`. A cell sitting at 3749 millivolts is
+    /// `0x0EA5`, which is an entirely ordinary cell voltage, so it bites in
+    /// normal use: seven frames in a three minute capture of a 6S pack.
+    fn unstuff(&self, need: usize) -> Option<(Vec<u8>, usize)> {
+        let mut clean = Vec::with_capacity(need);
+        clean.push(*self.buffer.first()?);
+        let mut at = 1;
+
+        while clean.len() < need {
+            let byte = *self.buffer.get(at)?;
+            clean.push(byte);
+            at += 1;
+            if byte == SYNC {
+                // A doubled sync is one payload byte. A single one is the
+                // start of the next frame. At the very end of the buffer
+                // there is no way to tell yet, so wait for another packet
+                // rather than guess and corrupt the frame.
+                if *self.buffer.get(at)? == SYNC {
+                    at += 1;
+                }
+            }
+        }
+
+        Some((clean, at))
     }
 
     /// Where the charger's header sits in the buffer, if it is there.
@@ -500,6 +535,69 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0], STATUS_REPLY);
         assert_eq!(reassembler.pending(), 0);
+    }
+
+    /// A real frame that arrived with a stuffed byte in it, recorded on
+    /// 2026-11-12. Cell four read 0x0EA5, 3749 mV, and the charger doubled
+    /// the A5 on the wire. 74 bytes where the length says 73.
+    const STUFFED_WIRE: [u8; 74] = [
+        0xA5, 0x20, 0x11, 0x43, 0x43, 0x00, 0x01, 0x17, 0x6B, 0x01, 0x06, 0x1D, 0x22, 0x00, 0x01,
+        0x20, 0x00, 0x00, 0x32, 0x00, 0x2D, 0x00, 0x0C, 0x58, 0x9F, 0x10, 0xD0, 0x07, 0x00, 0x00,
+        0x00, 0x00, 0x2D, 0x00, 0x00, 0x00, 0xDA, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0xAE, 0x0E, 0xAE, 0x0E, 0xA7, 0x0E, 0xA5, 0xA5, 0x0E, 0xBC, 0x0E, 0xAB, 0x0E,
+        0x97, 0x00, 0x9D, 0x00, 0x88, 0x00, 0x92, 0x00, 0xBB, 0x00, 0x88, 0x00, 0xEC, 0x0C,
+    ];
+
+    #[test]
+    fn a_stuffed_frame_is_unstuffed_and_then_verifies() {
+        let mut reassembler = Reassembler::new();
+        let frames = reassembler.push(&STUFFED_WIRE);
+        assert_eq!(frames.len(), 1, "the stuffed frame did not come out whole");
+        let frame = &frames[0];
+
+        // One byte shorter than the wire, and now the checksum agrees. Before
+        // unstuffing this frame was dropped as corrupt.
+        assert_eq!(frame.len(), 73);
+        assert!(
+            checksum_ok(frame),
+            "the unstuffed frame still fails its checksum"
+        );
+
+        let channel = parse_status(frame, 6).expect("the unstuffed frame did not parse");
+        // The cell that caused it, read correctly: 0x0EA5.
+        assert_eq!(
+            channel.cells_mv,
+            vec![3_758, 3_758, 3_751, 3_749, 3_772, 3_755]
+        );
+    }
+
+    #[test]
+    fn a_stuffed_frame_split_mid_escape_waits_rather_than_guessing() {
+        // Cut the packet between the two A5 bytes. Seeing a lone A5 at the
+        // end of the buffer, the reassembler cannot know whether it is a
+        // payload byte or the start of the next frame, and must wait.
+        let cut = 54;
+        assert_eq!(STUFFED_WIRE[cut - 1], SYNC);
+        let mut reassembler = Reassembler::new();
+        assert!(reassembler.push(&STUFFED_WIRE[..cut]).is_empty());
+
+        let frames = reassembler.push(&STUFFED_WIRE[cut..]);
+        assert_eq!(frames.len(), 1);
+        assert!(checksum_ok(&frames[0]));
+        assert_eq!(frames[0].len(), 73);
+    }
+
+    #[test]
+    fn stuffing_round_trips_through_the_reassembler() {
+        // Whatever build() escapes, the reassembler must recover, or the two
+        // halves of this file disagree about the wire.
+        let built = build(Command::STATUS, &[SYNC, 0x01, SYNC]);
+        let mut wire = vec![SYNC, CHARGER, APP];
+        wire.extend_from_slice(&built[3..]);
+        let mut reassembler = Reassembler::new();
+        let frames = reassembler.push(&wire);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(&frames[0][5..8], &[SYNC, 0x01, SYNC]);
     }
 
     #[test]

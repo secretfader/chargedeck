@@ -22,15 +22,6 @@ the finished state are unknown, and the app treats codes around 53 and 57 to 65
 specially, which suggests the error codes live up there. What would settle it:
 run a discharge and a storage program, and let a charge finish.
 
-**X1-18. Does the charger ever stuff an A5 in a reply?**
-Frames built for sending double any `A5` after the first. Whether the charger
-does the same coming back is unknown, and the app does not undo it either way.
-It has not bitten yet because the receiver syncs on the three byte sequence
-`A5 20 11` rather than on `A5` alone, which is unlikely to occur by chance
-inside a payload. What would settle it: a capture containing a cell voltage
-whose low byte is `A5`, which is 0x0EA5 or 3749 millivolts, a perfectly
-ordinary cell voltage.
-
 **X1-19. Does the charger report whether it is running on AC or on DC?**
 Asked for, and not found yet. Everything checked so far says no field in the
 status frame carries it. `connectionMethod` at offset 17 looked like the
@@ -142,6 +133,13 @@ pack on charge is no longer on the critical path.
 `passageway` 0, which this code calls channel A. Confirmed 2026-11-12 by
 charging a 6S pack in the left socket and watching passageway 0 report six
 cells while passageway 1 stayed idle. Settled.
+
+**X1-18. Does the charger ever stuff an A5 in a reply?** Yes, and it was a
+live bug rather than a theoretical one. Predicted that a cell at 3749 mV,
+`0x0EA5`, would trigger it, and that is exactly what happened: seven frames out
+of 227 in the 6S charging capture carried a stuffed byte, and every one was
+dropped as a failed checksum. The reassembler now unstuffs, and that capture
+replays clean. Settled 2026-11-12.
 
 **X1-12. Does command `0x4F` drop the link?** No. On its own it is accepted and
 the link survives. Settled by `chargedeck poke 0F044F62`, 2026-11-11.

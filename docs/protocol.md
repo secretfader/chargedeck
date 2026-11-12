@@ -189,9 +189,26 @@ A5 <to> <from> <len> <cmd> <payload...> <sum lo> <sum hi>
 | Whole frame on the wire | length byte plus 6 |
 | Checksum | 16 bit sum of everything from index 1 up to the checksum, little endian |
 
-Byte stuffing: when building a frame, any `A5` after the first is doubled. The
-app does not undo this when reading, it just takes the length and scans for the
-next header, so this implementation does the same.
+Byte stuffing: any `A5` after the first is doubled, **in both directions**. The
+charger does it too, which cost a real bug. The vendor's app does not undo it
+when reading, and copying that was wrong.
+
+It only bites when a payload byte happens to be `A5`, and a cell sitting at
+3749 millivolts is `0x0EA5`, which is a perfectly ordinary cell voltage. In a
+three minute capture of a 6S pack charging, seven frames out of 227 carried a
+stuffed byte. Every one of them was a frame the decoder threw away as corrupt,
+because the length said 73 bytes and the wire held 74, so the checksum landed
+on the wrong bytes.
+
+The failure was at least a safe one: a stuffed frame fails its checksum and is
+dropped, rather than being parsed one byte out of alignment and reported as
+plausible nonsense. That is luck rather than design, and the reassembler now
+unstuffs. `captures/07-charging-6s.txt` replays with no bad frames at all.
+
+One edge case worth knowing: an `A5` at the very end of the buffer is
+ambiguous, since it is either a stuffed payload byte or the start of the next
+frame, and which one cannot be known until the next packet arrives. The
+reassembler waits rather than guesses.
 
 A notification boundary is not a frame boundary. The first reply arrived with a
 stray `8B` in front of it and a status frame is 73 bytes, so the receiver scans
