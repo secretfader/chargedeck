@@ -68,6 +68,27 @@ internal model name. `0x4D` and `0x4E` are per channel and came back as all
 `FF`, which on this charger means no reading, so they need a pack connected
 before they say anything.
 
+**X1-21. Why will the app not supervise the agent?**
+A dead agent should be restarted, since the widget otherwise freezes on its
+last reading with nothing saying why. Three mechanisms were tried and none
+fired: `Process.terminationHandler` was never called when the agent was killed
+from outside, a scheduled `Timer` never ticked, and a `DispatchSourceTimer` on
+the main queue never ticked either. The app's own stdout and stderr go nowhere
+when it is launched as a bundle, and a log written to the shared container was
+never created, which says the handler genuinely never ran rather than that the
+logging was broken.
+
+The work is reverted rather than shipped half done: a supervisor that claims
+to watch and does not is worse than none, because it invites trusting it.
+The agent dying is in any case not something seen in practice, only something
+provoked by killing it by hand, and the menu already shows "Agent stopped"
+with a switch when it happens.
+
+What would settle it: find out why nothing on the main queue runs in this app.
+The suspicion is the `MenuBarExtra` only scene with `LSUIElement`, where there
+may be no main run loop of the usual kind at all, in which case supervision
+belongs in a launchd job or in the agent itself rather than in the app.
+
 ## Settled
 
 **X1-9. Is there an authentication step?** No. The app adds the charger with no
