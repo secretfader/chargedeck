@@ -83,6 +83,44 @@ pub enum Command {
     },
 }
 
+/// How the agent holds the Bluetooth link.
+///
+/// This is a real trade and there is no right answer for everyone. The
+/// charger takes one connection at a time and announces every connect and
+/// disconnect on its own screen, so letting go between readings frees the
+/// phone app and makes the charger flash messages all day, while holding on
+/// is silent and locks the phone out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Connect {
+    /// Hold the link while a channel is busy, let go when everything is idle.
+    ///
+    /// The default, because it puts the noise where it is least annoying.
+    /// During a charge, when the readings matter and you are watching the
+    /// widget rather than the phone, the link stays up and the charger says
+    /// nothing. When nothing is happening it lets go, so the phone app can
+    /// connect, and the occasional reconnect is the only time the charger
+    /// mentions Bluetooth.
+    #[default]
+    Auto,
+    /// Never let go. Silent, and the phone app can never connect.
+    Hold,
+    /// Let go after every reading. The phone app is free the most, and the
+    /// charger announces a connect and a disconnect every interval.
+    Sample,
+}
+
+impl Connect {
+    /// Parse the spelling used on the command line.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Connect::Auto),
+            "hold" => Ok(Connect::Hold),
+            "sample" => Ok(Connect::Sample),
+            other => Err(format!("{other:?} is not auto, hold or sample")),
+        }
+    }
+}
+
 /// A parsed command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -110,6 +148,8 @@ pub struct Options {
     pub no_response: bool,
     /// Seconds between agent readings.
     pub every: Duration,
+    /// How the agent should treat the Bluetooth link.
+    pub connect: Connect,
 }
 
 /// What to print for `--help`.
@@ -146,6 +186,8 @@ OPTIONS:
     --then <hex>          With poke, another frame to send after the last one.
     --out <file>          Where agent writes its JSON.
     --every <n>           Seconds between agent readings. Default 60.
+    --connect <mode>      auto, hold or sample. How to treat the link.
+                          auto holds it while charging and lets go when idle.
     --capture <file>      With probe, record everything written and heard.
     --raw                 Print every frame, not just the decoded summary.
     --all                 With scan, print every device rather than likely ones.
@@ -187,6 +229,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
     let mut then: Vec<Vec<u8>> = Vec::new();
     let mut out: Option<String> = None;
     let mut every = DEFAULT_AGENT_SECONDS;
+    let mut connect = Connect::default();
     let mut learn_after = DEFAULT_LEARN_AFTER;
     let mut positional: Vec<String> = Vec::new();
 
@@ -226,6 +269,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
             "--sweep" => sweep = true,
             "--no-response" => no_response = true,
             "--out" => out = Some(value("--out")?),
+            "--connect" => connect = Connect::parse(&value("--connect")?)?,
             "--every" => {
                 every = value("--every")?
                     .parse()
@@ -305,6 +349,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
         from,
         no_response,
         every: Duration::from_secs(every.max(5)),
+        connect,
     })
 }
 
@@ -434,6 +479,20 @@ mod tests {
             parsed("snapshot").unwrap().command,
             Command::Snapshot { out: None }
         );
+    }
+
+    #[test]
+    fn the_connection_mode_parses_and_defaults_to_auto() {
+        assert_eq!(parsed("agent /tmp/a").unwrap().connect, Connect::Auto);
+        assert_eq!(
+            parsed("agent /tmp/a --connect hold").unwrap().connect,
+            Connect::Hold
+        );
+        assert_eq!(
+            parsed("agent /tmp/a --connect SAMPLE").unwrap().connect,
+            Connect::Sample
+        );
+        assert!(parsed("agent /tmp/a --connect sometimes").is_err());
     }
 
     #[test]

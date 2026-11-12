@@ -40,6 +40,7 @@ agent. Settings live under the disclosure triangle:
 
 | Setting | What it does |
 | --- | --- |
+| Bluetooth | Hold while charging, always connected, or reconnect each reading. |
 | Read every | 10 to 300 seconds between readings. Changing it restarts the agent. |
 | Name | What you call it, shown in the menu and on the widget. |
 | Show an icon in the menu bar | Turn the icon off if the bar is full. |
@@ -78,12 +79,20 @@ sandboxed widget extension and an ordinary process can see:
 
 ## Three Decisions Worth Knowing About
 
-**The agent lets go of the charger between readings.** The charger takes one
-Bluetooth connection at a time, so an agent that held on would lock your phone
-app out of your own charger for as long as it ran. Connecting, reading both
-channels and disconnecting costs a few seconds per pass and gives the phone
-every gap in between. The worst case is a reading that's a minute old, which is
-the right way to be wrong.
+**The agent holds the link while something is charging, and lets go when
+nothing is.** That's the default, and it's a compromise between two real
+costs. The charger takes one Bluetooth connection at a time, so holding on
+locks your phone app out. But it also announces every connect and disconnect
+on its own screen, so letting go between readings makes the thing on your
+bench flash Bluetooth messages all day.
+
+Holding while charging puts the noise where it bothers you least: silent
+during a charge, when you're watching the widget anyway, and free for the
+phone when the charger is idle. You can pick either extreme in Settings.
+
+Holding the link means polling every three seconds whether or not a reading is
+due, because the charger hangs up on a connection that goes quiet. The file is
+still only written on your chosen interval.
 
 **The app isn't sandboxed, and that's deliberate.** It has to launch the agent
 as a child process so that Bluetooth permission gets attributed to an app with

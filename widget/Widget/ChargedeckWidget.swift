@@ -23,13 +23,17 @@ struct ChargerProvider: TimelineProvider {
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<ChargerEntry>) -> Void) {
         let state = SharedStore.load()
-        // Ask to be redrawn sooner while something is charging, since the
-        // numbers are moving then and stale ones mislead. When everything is
-        // idle the picture does not change, so there is nothing to gain by
-        // spending the refresh budget on it.
-        let busy = state?.busyChannels.isEmpty == false
-        let next = Date().addingTimeInterval(busy ? 60 : 300)
+        // Always a minute, busy or not. Backing off to five minutes while
+        // everything looked idle seemed thrifty and was wrong: a charge
+        // starting is exactly the moment the picture changes, and the widget
+        // was deciding not to look for it precisely then. It showed an idle
+        // channel for minutes after a pack went on.
+        //
+        // This does not depend on the app nudging the widget, which it also
+        // does. A widget that only updates when something else remembers to
+        // tell it is a widget that freezes the first time that path breaks.
         let entry = ChargerEntry(date: Date(), state: state)
+        let next = Date().addingTimeInterval(60)
         completion(Timeline(entries: [entry], policy: .after(next)))
     }
 }

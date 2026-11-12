@@ -52,103 +52,162 @@ pub struct Sample {
     pub channels: Vec<Channel>,
 }
 
-/// Take one reading from the charger, then let go of it.
-pub async fn sample(options: &Options) -> Result<Sample, String> {
-    let mut link = crate::radio(options).await?;
-    link.connect().await.map_err(|error| error.to_string())?;
-    // The module forwards only writes that go without a response.
-    link.force_no_response(true);
-
-    let outcome = gather(&mut link, options).await;
-    // Let go whatever happened, so a failure does not leave the phone app
-    // locked out until this process exits.
-    link.disconnect().await.ok();
-    outcome
+/// A charger that is connected and has been through the handshake.
+///
+/// Worth holding open. The charger announces every connect and disconnect on
+/// its own screen, so an agent that reconnects once a minute makes the thing
+/// on the bench flash Bluetooth messages all day. Keeping the link lets the
+/// polling cost nothing visible.
+#[derive(Debug)]
+pub struct Session {
+    link: chargedeck_ble::HostLink,
+    write_to: chargedeck_ble::Uuid,
+    reassembler: Reassembler,
+    /// What the charger said about itself during the handshake.
+    pub info: Option<SystemInfo>,
+    /// What it calls itself.
+    pub device: Option<String>,
 }
 
-/// The part that can fail, with the disconnect handled by the caller.
-async fn gather(link: &mut chargedeck_ble::HostLink, _options: &Options) -> Result<Sample, String> {
-    let device = link.name().await;
-    link.subscribe_all()
-        .await
-        .map_err(|error| error.to_string())?;
+impl Session {
+    /// Connect, subscribe, and do the password and information exchange.
+    pub async fn open(options: &Options) -> Result<Self, String> {
+        let mut link = crate::radio(options).await?;
+        link.connect().await.map_err(|error| error.to_string())?;
+        // The module forwards only writes that go without a response.
+        link.force_no_response(true);
 
-    let write_to = chargedeck_ble::capture::parse_uuid("FFF2")?;
-    let mut reassembler = Reassembler::new();
-    let mut sample = Sample {
-        device,
-        ..Sample::default()
-    };
-
-    // Password, then system information, then one status request per channel.
-    for frame in [ovonic::password(), ovonic::system_info()] {
-        link.write(&write_to, &frame)
-            .await
-            .map_err(|error| error.to_string())?;
-        drain(link, &mut reassembler, &mut sample, HANDSHAKE_WAIT).await?;
+        match Self::handshake(link).await {
+            Ok(session) => Ok(session),
+            Err((mut link, error)) => {
+                // Let go whatever happened, so a failed handshake does not
+                // leave the phone app locked out until this process exits.
+                link.disconnect().await.ok();
+                Err(error)
+            }
+        }
     }
 
-    let channels = sample.info.as_ref().map_or(2, |info| info.channels).max(1);
-    for channel in 0..channels {
-        link.write(&write_to, &ovonic::status(channel))
-            .await
-            .map_err(|error| error.to_string())?;
-        drain(link, &mut reassembler, &mut sample, STATUS_WAIT).await?;
+    /// The part after connecting, which hands the link back when it fails.
+    async fn handshake(
+        mut link: chargedeck_ble::HostLink,
+    ) -> Result<Self, (chargedeck_ble::HostLink, String)> {
+        let device = link.name().await;
+        if let Err(error) = link.subscribe_all().await {
+            return Err((link, error.to_string()));
+        }
+        let write_to = match chargedeck_ble::capture::parse_uuid("FFF2") {
+            Ok(uuid) => uuid,
+            Err(error) => return Err((link, error)),
+        };
+
+        let mut session = Session {
+            link,
+            write_to,
+            reassembler: Reassembler::new(),
+            info: None,
+            device,
+        };
+
+        let mut scratch = Sample::default();
+        for frame in [ovonic::password(), ovonic::system_info()] {
+            if let Err(error) = session.link.write(&session.write_to, &frame).await {
+                return Err((session.link, error.to_string()));
+            }
+            if let Err(error) = session.drain(&mut scratch, HANDSHAKE_WAIT).await {
+                return Err((session.link, error));
+            }
+        }
+        session.info = scratch.info;
+        Ok(session)
     }
 
-    if sample.channels.is_empty() {
-        return Err("the charger answered the handshake but reported no channels".to_string());
+    /// Ask every channel for its status, once.
+    pub async fn poll(&mut self) -> Result<Sample, String> {
+        let mut sample = Sample {
+            device: self.device.clone(),
+            info: self.info.clone(),
+            ..Sample::default()
+        };
+        let channels = self.info.as_ref().map_or(2, |info| info.channels).max(1);
+        for channel in 0..channels {
+            let frame = ovonic::status(channel);
+            self.link
+                .write(&self.write_to, &frame)
+                .await
+                .map_err(|error| error.to_string())?;
+            self.drain(&mut sample, STATUS_WAIT).await?;
+        }
+        if sample.channels.is_empty() {
+            return Err("the charger answered the handshake but reported no channels".to_string());
+        }
+        Ok(sample)
     }
-    Ok(sample)
-}
 
-/// Read notifications until the charger goes quiet or the budget runs out.
-async fn drain(
-    link: &mut chargedeck_ble::HostLink,
-    reassembler: &mut Reassembler,
-    sample: &mut Sample,
-    budget: Duration,
-) -> Result<(), String> {
-    let until = Instant::now() + budget;
-    while Instant::now() < until {
-        let left = until.saturating_duration_since(Instant::now());
-        match link.next(left).await {
-            Ok(Some(notification)) => {
-                for frame in reassembler.push(&notification.value) {
-                    if !ovonic::checksum_ok(&frame) {
-                        continue;
-                    }
-                    if let Some(info) = ovonic::parse_system_info(&frame) {
-                        sample.info = Some(info);
-                        continue;
-                    }
-                    let ports = sample
-                        .info
-                        .as_ref()
-                        .map_or(MAX_CELLS, |info| usize::from(info.balance_ports));
-                    if let Some(channel) = ovonic::parse_status(&frame, ports.clamp(1, MAX_CELLS)) {
-                        if let Some(input) = ovonic::parse_input(&frame) {
-                            sample.input = Some(input);
+    /// Whether the link is still up.
+    pub async fn connected(&self) -> bool {
+        self.link.connected().await
+    }
+
+    /// Let the charger go.
+    pub async fn close(mut self) {
+        self.link.disconnect().await.ok();
+    }
+
+    /// Read notifications until the charger goes quiet or the budget is out.
+    async fn drain(&mut self, sample: &mut Sample, budget: Duration) -> Result<(), String> {
+        let until = Instant::now() + budget;
+        while Instant::now() < until {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.link.next(left).await {
+                Ok(Some(notification)) => {
+                    for frame in self.reassembler.push(&notification.value) {
+                        if !ovonic::checksum_ok(&frame) {
+                            continue;
                         }
-                        // A later reading of the same channel replaces an
-                        // earlier one rather than appending, so a pass that
-                        // hears twice does not report four channels.
-                        match sample
-                            .channels
-                            .iter_mut()
-                            .find(|existing| existing.index == channel.index)
+                        if let Some(info) = ovonic::parse_system_info(&frame) {
+                            sample.info = Some(info);
+                            continue;
+                        }
+                        let ports = sample
+                            .info
+                            .as_ref()
+                            .or(self.info.as_ref())
+                            .map_or(MAX_CELLS, |info| usize::from(info.balance_ports));
+                        if let Some(channel) =
+                            ovonic::parse_status(&frame, ports.clamp(1, MAX_CELLS))
                         {
-                            Some(existing) => *existing = channel,
-                            None => sample.channels.push(channel),
+                            if let Some(input) = ovonic::parse_input(&frame) {
+                                sample.input = Some(input);
+                            }
+                            // A later reading of a channel replaces an earlier
+                            // one rather than appending, so a pass that hears
+                            // twice does not report four channels.
+                            match sample
+                                .channels
+                                .iter_mut()
+                                .find(|existing| existing.index == channel.index)
+                            {
+                                Some(existing) => *existing = channel,
+                                None => sample.channels.push(channel),
+                            }
                         }
                     }
                 }
+                Ok(None) => return Ok(()),
+                Err(error) => return Err(error.to_string()),
             }
-            Ok(None) => return Ok(()),
-            Err(error) => return Err(error.to_string()),
         }
+        Ok(())
     }
-    Ok(())
+}
+
+/// Take one reading from the charger, then let go of it.
+pub async fn sample(options: &Options) -> Result<Sample, String> {
+    let mut session = Session::open(options).await?;
+    let outcome = session.poll().await;
+    session.close().await;
+    outcome
 }
 
 /// Render a sample as the JSON the widget reads.

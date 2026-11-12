@@ -61,6 +61,19 @@ const PASS_ATTEMPTS: u32 = 3;
 /// How long to wait before trying again within one pass.
 const BETWEEN_ATTEMPTS: Duration = Duration::from_secs(3);
 
+/// How often to poll while holding the link open.
+///
+/// Holding the link is not enough on its own: the charger hangs up on a
+/// connection that goes quiet. A held session polled once every twenty
+/// seconds was gone by the second poll, every time, which looked like the
+/// hold failing and was really the charger dropping us. `watch` never hit
+/// this because it polls twice a second.
+///
+/// Three seconds is well inside whatever the real timeout is, and it is
+/// cheap: the link is already up, so a poll is two short writes and their
+/// replies.
+const HOLD_POLL: Duration = Duration::from_secs(3);
+
 /// How many passes must fail in a row before the failure is published.
 ///
 /// Three, so roughly three minutes of silence. Below that a miss is almost
@@ -661,38 +674,67 @@ async fn snapshot_once(options: &Options, out: Option<&str>) -> Result<(), Strin
 /// like too.
 async fn agent(options: &Options, out: &str) -> Result<(), String> {
     println!(
-        "Reading every {:.0}s into {out}. Ctrl-C to stop.",
-        options.every.as_secs_f64()
+        "Reading every {:.0}s into {out}, connection mode {:?}. Ctrl-C to stop.",
+        options.every.as_secs_f64(),
+        options.connect
     );
+
     let mut passes = 0u64;
     let mut failures = 0u64;
     let mut consecutive = 0u32;
+    // The open session, when the mode keeps one. Dropping it is what makes
+    // the charger announce a disconnect, so it is held across passes.
+    let mut held: Option<snapshot::Session> = None;
+    // When the file was last written, as opposed to when the charger was last
+    // read. While a link is held those happen at different rates: the charger
+    // must be polled often to keep the link, and nothing downstream benefits
+    // from the file churning that fast.
+    let mut last_write: Option<Instant> = None;
+
     loop {
-        let mut attempt = 0;
-        let outcome = loop {
-            attempt += 1;
-            match snapshot::sample(options).await {
-                Ok(sample) => break Ok(sample),
-                Err(error) if attempt < PASS_ATTEMPTS => {
-                    eprintln!("attempt {attempt} failed: {error}");
-                    tokio::time::sleep(BETWEEN_ATTEMPTS).await;
-                }
-                Err(error) => break Err(error),
-            }
-        };
+        let outcome = read_once(options, &mut held).await;
 
         match &outcome {
             Ok(sample) => {
                 passes += 1;
                 consecutive = 0;
-                // Being unable to write is fatal, unlike being unable to read
-                // the charger. Nothing downstream would ever see anything
-                // again, so carrying on would be pretending to work.
-                snapshot::write_atomically(out, &snapshot::to_json(sample, None))?;
+
+                // Decide whether to keep the link for the next pass. Doing it
+                // here, after a reading, is the only moment we know whether
+                // anything is actually charging.
+                let busy = sample.channels.iter().any(|channel| {
+                    channel.activity != chargedeck_x1::Activity::Idle
+                        && channel.activity != chargedeck_x1::Activity::Unknown
+                });
+                let keep = match options.connect {
+                    args::Connect::Hold => true,
+                    args::Connect::Sample => false,
+                    args::Connect::Auto => busy,
+                };
+                if !keep {
+                    if let Some(session) = held.take() {
+                        session.close().await;
+                    }
+                }
+
+                if last_write.is_none_or(|at| at.elapsed() >= options.every) {
+                    // Being unable to write is fatal, unlike being unable to
+                    // read the charger. Nothing downstream would ever see
+                    // anything again, so carrying on would be pretending to
+                    // work.
+                    snapshot::write_atomically(out, &snapshot::to_json(sample, None))?;
+                    last_write = Some(Instant::now());
+                }
             }
             Err(error) => {
                 failures += 1;
                 consecutive += 1;
+                // A failed pass means the link, if any, is suspect. Drop it so
+                // the next pass starts clean rather than retrying down a pipe
+                // that has already stopped answering.
+                if let Some(session) = held.take() {
+                    session.close().await;
+                }
                 eprintln!(
                     "pass failed after {PASS_ATTEMPTS} attempts ({consecutive} in a row): {error}"
                 );
@@ -710,14 +752,87 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
             }
         }
 
+        // Poll fast enough to keep a held link alive, or wait out the whole
+        // interval when there is no link to keep.
+        let wait = if held.is_some() {
+            HOLD_POLL.min(options.every)
+        } else {
+            options.every
+        };
         tokio::select! {
-            _ = tokio::time::sleep(options.every) => {}
+            _ = tokio::time::sleep(wait) => {}
             _ = tokio::signal::ctrl_c() => {
+                if let Some(session) = held.take() {
+                    session.close().await;
+                }
                 println!();
                 println!("Stopping after {passes} good pass(es) and {failures} failure(s).");
                 return Ok(());
             }
         }
+    }
+}
+
+/// One reading, reusing the open session when there is one.
+///
+/// Retries because a single scan right after a disconnect finds the charger
+/// perhaps a third of the time: the host stack's view of what is in range goes
+/// stale the moment a link drops, and the charger takes a moment to start
+/// advertising again. A held session skips all of that, which is most of the
+/// reason holding it is worth doing.
+async fn read_once(
+    options: &Options,
+    held: &mut Option<snapshot::Session>,
+) -> Result<snapshot::Sample, String> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+
+        // Ask the stack whether the held link is still up before writing
+        // into it. Silence on BLE is ambiguous, and a write into a link that
+        // has already gone costs a timeout before it admits it.
+        if held.is_some() && !held.as_ref().unwrap().connected().await {
+            if let Some(session) = held.take() {
+                session.close().await;
+            }
+        }
+
+        if let Some(session) = held.as_mut() {
+            match session.poll().await {
+                Ok(sample) => return Ok(sample),
+                Err(error) => {
+                    // The link we were holding has stopped working. Let it go
+                    // and fall through to opening a fresh one.
+                    eprintln!("the held link stopped answering: {error}");
+                    if let Some(session) = held.take() {
+                        session.close().await;
+                    }
+                }
+            }
+        }
+
+        match snapshot::Session::open(options).await {
+            Ok(mut session) => match session.poll().await {
+                Ok(sample) => {
+                    *held = Some(session);
+                    return Ok(sample);
+                }
+                Err(error) => {
+                    session.close().await;
+                    if attempt >= PASS_ATTEMPTS {
+                        return Err(error);
+                    }
+                    eprintln!("attempt {attempt} failed: {error}");
+                }
+            },
+            Err(error) => {
+                if attempt >= PASS_ATTEMPTS {
+                    return Err(error);
+                }
+                eprintln!("attempt {attempt} failed: {error}");
+            }
+        }
+        tokio::time::sleep(BETWEEN_ATTEMPTS).await;
     }
 }
 

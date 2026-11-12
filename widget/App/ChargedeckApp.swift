@@ -46,6 +46,18 @@ final class AgentController: ObservableObject {
         }
     }
 
+    /// How the agent should treat the Bluetooth link.
+    ///
+    /// The charger announces every connect and disconnect on its own screen,
+    /// so this is as much about whether the thing on the bench is flashing
+    /// messages all day as it is about the phone app.
+    @Published var connectMode: String {
+        didSet {
+            UserDefaults.standard.set(connectMode, forKey: "connectMode")
+            restartIfRunning()
+        }
+    }
+
     /// Whether to put an icon in the menu bar.
     ///
     /// Off is a real choice, not a hidden state. On a laptop with a notch the
@@ -72,6 +84,7 @@ final class AgentController: ObservableObject {
         displayName = SharedStore.displayName ?? ""
         autoStart = defaults.object(forKey: "autoStart") as? Bool ?? true
         showMenuBarIcon = defaults.object(forKey: "showMenuBarIcon") as? Bool ?? true
+        connectMode = defaults.string(forKey: "connectMode") ?? "auto"
         state = SharedStore.load()
         watch()
         if autoStart { start() }
@@ -131,7 +144,12 @@ final class AgentController: ObservableObject {
         // No name filter. The agent picks the charger out of a scan itself,
         // ranking by how well a name matches and then by signal strength, so
         // this is not something the owner should have to know or type.
-        task.arguments = ["agent", "--out", stateURL.path, "--every", String(interval)]
+        task.arguments = [
+            "agent",
+            "--out", stateURL.path,
+            "--every", String(interval),
+            "--connect", connectMode,
+        ]
 
         let pipe = Pipe()
         task.standardOutput = pipe
@@ -401,8 +419,37 @@ struct MenuContent: View {
         }
     }
 
+    /// What the chosen Bluetooth mode costs, in a sentence.
+    private var connectionHelp: String {
+        switch agent.connectMode {
+        case "hold":
+            return "The link stays up, so the charger never announces Bluetooth. Your phone app will not be able to connect at all while the agent runs."
+        case "sample":
+            return "Lets go after every reading, so your phone app can connect in the gaps. The charger announces a connect and a disconnect each time."
+        default:
+            return "Stays connected while something is charging, so the charger stays quiet when it matters, and lets go when both channels are idle so your phone app can connect."
+        }
+    }
+
     private var settings: some View {
         VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Bluetooth")
+                    .font(.caption)
+                Picker("", selection: $agent.connectMode) {
+                    Text("Hold while charging").tag("auto")
+                    Text("Always connected").tag("hold")
+                    Text("Reconnect each reading").tag("sample")
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                Text(connectionHelp)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
                     Text("Read every")
@@ -420,10 +467,9 @@ struct MenuContent: View {
                     in: 10...300,
                     step: 10
                 )
-                Text("The charger takes one connection at a time, so your phone app can only reach it between readings.")
+                Text("How often to ask the charger for a reading.")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
 
             VStack(alignment: .leading, spacing: 3) {

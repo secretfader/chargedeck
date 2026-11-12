@@ -167,6 +167,23 @@ Guangdong, and it is unreachable from this network. See `unknowns.md`.
 Note that `com.grepow.ovonic` on Google Play is **not** this app. Its listing
 describes a car jump starter and a battery health monitor.
 
+## The charger hangs up on a quiet link
+
+It drops a connection that stops talking. A held session polled once every
+twenty seconds was gone by the second poll, every time, reporting no channels
+rather than a disconnect. Polling every three seconds holds it indefinitely,
+and `watch` had never run into it because it polls twice a second.
+
+This matters more than it sounds, because the charger announces every connect
+and disconnect on its own front panel. An agent that reconnects for each
+reading makes the thing on the bench flash Bluetooth messages all day. Holding
+the link is silent, but holding it means polling often enough to keep it, not
+just holding a handle and hoping.
+
+No pairing or bonding is involved anywhere in this. The charger accepts a
+connection from anything, with the password frame as the only gate, and macOS
+never prompts to pair.
+
 ## The wire format
 
 Solved. Worked out from the vendor's Android app version 1.0.5, then confirmed
