@@ -1,0 +1,5 @@
+/target
+.DS_Store
+widget/build/
+widget/Chargedeck.xcodeproj/
+widget/Agent/chargedeck

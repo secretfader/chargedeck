@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/ble", "crates/x1", "crates/cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+# No license field, deliberately. Nothing here is published, so by default it
+# grants nobody any rights. Adding an SPDX expression would publish a grant to
+# everyone who ends up with a copy. Decide that before adding one back.
+publish = false
+
+[workspace.dependencies]
+chargedeck-ble = { path = "crates/ble" }
+chargedeck-x1 = { path = "crates/x1" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

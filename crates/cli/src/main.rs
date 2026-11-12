@@ -1,0 +1,997 @@
+//! Track an Ovonic X1 Ultra over Bluetooth.
+//!
+//! The charger has a Bluetooth module and a phone app, and the protocol
+//! between them is published nowhere: no vendor document, no third party
+//! description of this model's wire format. So this binary is built to find
+//! that protocol out and then to use it, in that order, and the commands sit
+//! in the order the work happens:
+//!
+//! ```text
+//! chargedeck scan                      what is in range
+//! chargedeck gatt                      what the charger exposes
+//! chargedeck capture captures/a.txt    record a charge, bytes and all
+//! chargedeck analyze captures/a.txt    what do those bytes mean
+//! chargedeck watch                     use what we now know
+//! ```
+//!
+//! No extra hardware. The Mac's own Bluetooth radio is the central, so there
+//! is nothing to plug in and nothing to flash. An ESP32 would only earn a
+//! place here for a logger that runs without the laptop, and a sniffer dongle
+//! only if the phone app's own traffic has to be watched from outside.
+//!
+//! Every reading produced by a guessed field map says so on the line it is
+//! printed on. On a protocol this provisional, output that does not admit what
+//! it is becomes a remembered fact within a week.
+
+mod args;
+mod report;
+mod snapshot;
+mod stamp;
+
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use chargedeck_ble::capture::{Capture, Direction, Event};
+use chargedeck_ble::{short, HostLink, Link, Replay, Target, Uuid};
+use chargedeck_x1::analyze::{analyse, group};
+use chargedeck_x1::decode::{infer, Reading};
+use chargedeck_x1::frame::{guess_checksum, guess_framing};
+use chargedeck_x1::ovonic::{self, Reassembler};
+use chargedeck_x1::telemetry;
+use chargedeck_x1::{Decoder, Profile};
+
+use args::{Command, Options};
+
+/// How long to wait on one notification before going round the loop again.
+///
+/// Short, so that the elapsed time check and Ctrl-C both stay responsive on a
+/// charger that has nothing to say.
+const SLICE: Duration = Duration::from_millis(250);
+
+/// How long to wait for an answer to each handshake frame.
+///
+/// The password reply came back in 300 ms and system information in 130 ms,
+/// so this is generous. It is a budget rather than a delay: the loop moves on
+/// as soon as the charger goes quiet again.
+const HANDSHAKE_WAIT: Duration = Duration::from_millis(900);
+
+/// How long between status requests.
+///
+/// One channel per tick, so a dual charger sees each channel every 1.2
+/// seconds. The app polls at about this rate and the charger keeps up with it
+/// comfortably.
+const POLL_EVERY: Duration = Duration::from_millis(600);
+
+/// How long to listen after a `poke`, for a reply.
+const POKE_LISTEN: Duration = Duration::from_secs(5);
+
+/// How long to listen between two frames of a `poke`.
+///
+/// Long enough for a password frame to be answered and acted on, short enough
+/// that a charger which wants a prompt poll still gets one.
+const BETWEEN_FRAMES: Duration = Duration::from_millis(600);
+
+/// How long to listen after each candidate during a `probe`.
+///
+/// Short, because 500 candidates at a second each is most of ten minutes and
+/// a charger that answers at all answers promptly. A reply that takes longer
+/// than this will still be seen, just attributed to the next candidate, which
+/// the report makes obvious rather than hiding.
+const PROBE_LISTEN: Duration = Duration::from_millis(350);
+
+/// How long to wait for a reply to a read during `gatt`.
+const READ_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let options = match args::parse(std::env::args().skip(1)) {
+        Ok(options) => options,
+        Err(message) => {
+            if message.is_empty() {
+                print!("{}", args::USAGE);
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("chargedeck: {message}");
+            eprintln!();
+            eprint!("{}", args::USAGE);
+            return ExitCode::FAILURE;
+        }
+    };
+
+    match run(options).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("chargedeck: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Do what was asked.
+async fn run(options: Options) -> Result<(), String> {
+    match &options.command {
+        Command::Scan => scan(&options).await,
+        Command::Gatt => gatt(&options).await,
+        Command::Watch => listen(&options, None).await,
+        Command::Capture { path, note } => {
+            listen(&options, Some((path.clone(), note.clone()))).await
+        }
+        Command::Analyze { path } => analyze(path),
+        Command::Replay { path, live } => replay(&options, path, *live).await,
+        Command::Snapshot { out } => snapshot_once(&options, out.as_deref()).await,
+        Command::Agent { out } => agent(&options, out).await,
+        Command::Probe { sweep, capture } => probe(&options, *sweep, capture.as_deref()).await,
+        Command::Poke { frames, to } => poke(&options, frames, to.as_deref()).await,
+    }
+}
+
+/// How to pick the device out of a scan, from the options.
+fn target(options: &Options) -> Target {
+    match (&options.id, &options.name) {
+        (Some(id), _) => Target::Id(id.clone()),
+        (None, Some(name)) => Target::Name(name.clone()),
+        (None, None) => Target::Guess,
+    }
+}
+
+/// Open the host radio.
+pub(crate) async fn radio(options: &Options) -> Result<HostLink, String> {
+    let mut link = HostLink::open(options.scan, target(options), options.trace)
+        .await
+        .map_err(|error| error.to_string())?;
+    link.force_no_response(options.no_response);
+    Ok(link)
+}
+
+/// List what is in range.
+async fn scan(options: &Options) -> Result<(), String> {
+    println!(
+        "Scanning for {:.0} seconds. Nothing is connected to.",
+        options.scan.as_secs_f64()
+    );
+    let link = radio(options).await?;
+    let survey = link.scan().await.map_err(|error| error.to_string())?;
+    println!();
+    report::survey(&survey, options.all);
+    Ok(())
+}
+
+/// Connect and print everything the charger exposes.
+async fn gatt(options: &Options) -> Result<(), String> {
+    let mut link = radio(options).await?;
+    println!("Looking for {}.", target(options));
+    link.connect().await.map_err(|error| error.to_string())?;
+    println!(
+        "Connected to {}{}.",
+        link.name()
+            .await
+            .unwrap_or_else(|| "an unnamed device".to_string()),
+        link.id().map(|id| format!(" ({id})")).unwrap_or_default()
+    );
+
+    let characteristics: Vec<_> = link.survey().to_vec();
+    report::gatt(&characteristics);
+
+    // Read everything readable. On a charger this is usually where the
+    // firmware version, the serial number and the module's own name live, and
+    // it is free information: no command has to be guessed to get it.
+    let readable: Vec<Uuid> = characteristics
+        .iter()
+        .filter(|characteristic| characteristic.properties.read)
+        .map(|characteristic| characteristic.uuid)
+        .collect();
+    if !readable.is_empty() {
+        println!();
+        println!("Reading the {} readable characteristic(s):", readable.len());
+        for uuid in readable {
+            match tokio::time::timeout(READ_TIMEOUT, link.read(&uuid)).await {
+                Ok(Ok(value)) => {
+                    let text: String = value
+                        .iter()
+                        .map(|byte| {
+                            if byte.is_ascii_graphic() || *byte == b' ' {
+                                *byte as char
+                            } else {
+                                '.'
+                            }
+                        })
+                        .collect();
+                    println!(
+                        "    {:<40} {:<32} {text}",
+                        short(&uuid),
+                        chargedeck_ble::hex(&value)
+                    );
+                }
+                Ok(Err(error)) => println!("    {:<40} refused: {error}", short(&uuid)),
+                Err(_) => println!("    {:<40} no answer", short(&uuid)),
+            }
+        }
+    }
+
+    link.disconnect().await.map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Connect, subscribe to everything, and report what arrives.
+///
+/// One function for both `watch` and `capture`, because they differ only in
+/// whether the bytes are also written to a file. Keeping them together is what
+/// stops a capture and a watch disagreeing about what was on the wire.
+async fn listen(
+    options: &Options,
+    recording: Option<(String, Option<String>)>,
+) -> Result<(), String> {
+    let mut link = radio(options).await?;
+    println!("Looking for {}.", target(options));
+    link.connect().await.map_err(|error| error.to_string())?;
+    // Not a preference and not optional. The charger's module forwards only
+    // writes that go without a response; one sent with a response is accepted
+    // by the GATT layer and then quietly goes nowhere, which looks exactly
+    // like a charger ignoring a correct command.
+    link.force_no_response(true);
+
+    let name = link
+        .name()
+        .await
+        .unwrap_or_else(|| "an unnamed device".to_string());
+    println!("Connected to {name}.");
+
+    let subscribed = link
+        .subscribe_all()
+        .await
+        .map_err(|error| error.to_string())?;
+    if subscribed.is_empty() {
+        link.disconnect().await.ok();
+        return Err("nothing on this device can notify, so it will never answer".to_string());
+    }
+
+    let write_to = chargedeck_ble::capture::parse_uuid("FFF2")?;
+    if !link
+        .survey()
+        .iter()
+        .any(|characteristic| characteristic.uuid == write_to)
+    {
+        link.disconnect().await.ok();
+        return Err("this device has no FFF2 to write to, so it is not an X1 Ultra".to_string());
+    }
+
+    let mut capture = Capture {
+        device: Some(match &recording {
+            Some((_, Some(note))) => format!("{name} [{note}]"),
+            _ => name.clone(),
+        }),
+        recorded: Some(stamp::now()),
+        events: Vec::new(),
+    };
+
+    let started = Instant::now();
+    let mut reassembler = Reassembler::new();
+    let mut heard = 0usize;
+    let mut balance_ports = telemetry::MAX_CELLS;
+    let mut channels = telemetry::CHANNELS as u8;
+
+    // The password first, because nothing else is answered until it has been
+    // accepted, then system information, because that is what says how many
+    // channels there are and how many cells each one reserves room for.
+    for (what, frame) in [
+        ("the password", ovonic::password()),
+        ("system information", ovonic::system_info()),
+    ] {
+        link.write(&write_to, &frame)
+            .await
+            .map_err(|error| error.to_string())?;
+        if recording.is_some() {
+            capture.events.push(Event {
+                at: started.elapsed(),
+                direction: Direction::ToDevice,
+                characteristic: write_to,
+                bytes: frame.clone(),
+            });
+        }
+
+        let until = Instant::now() + HANDSHAKE_WAIT;
+        while Instant::now() < until {
+            let left = until.saturating_duration_since(Instant::now());
+            match link.next(left).await {
+                Ok(Some(notification)) => {
+                    heard += 1;
+                    if recording.is_some() {
+                        capture.events.push(Event::pushed(&notification));
+                    }
+                    for frame in reassembler.push(&notification.value) {
+                        if options.raw {
+                            report::frame(
+                                notification.at,
+                                &notification.characteristic,
+                                &frame,
+                                Some(ovonic::checksum_ok(&frame)),
+                            );
+                        }
+                        if let Some(info) = ovonic::parse_system_info(&frame) {
+                            report::system_info(&info);
+                            balance_ports =
+                                usize::from(info.balance_ports).clamp(1, telemetry::MAX_CELLS);
+                            channels = info.channels.clamp(1, telemetry::CHANNELS as u8);
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    link.disconnect().await.ok();
+                    return Err(format!("the link failed during {what}: {error}"));
+                }
+            }
+        }
+    }
+
+    if heard == 0 {
+        link.disconnect().await.ok();
+        return Err(
+            "the charger answered neither the password nor the information request, \
+                    though it is on the air and connectable"
+                .to_string(),
+        );
+    }
+
+    println!(
+        "Polling {channels} channel(s) every {:.1}s, for {:.0}s. Ctrl-C to stop.",
+        POLL_EVERY.as_secs_f64(),
+        options.seconds.as_secs_f64()
+    );
+    println!();
+
+    let mut next_poll = Instant::now();
+    let mut asking: u8 = 0;
+    let outcome = loop {
+        if started.elapsed() >= options.seconds {
+            break Ok(());
+        }
+
+        if Instant::now() >= next_poll {
+            let frame = ovonic::status(asking);
+            if let Err(error) = link.write(&write_to, &frame).await {
+                break Err(error.to_string());
+            }
+            if recording.is_some() {
+                capture.events.push(Event {
+                    at: started.elapsed(),
+                    direction: Direction::ToDevice,
+                    characteristic: write_to,
+                    bytes: frame,
+                });
+            }
+            asking = (asking + 1) % channels.max(1);
+            next_poll = Instant::now() + POLL_EVERY;
+        }
+
+        let pushed = tokio::select! {
+            result = link.next(SLICE) => result,
+            _ = tokio::signal::ctrl_c() => {
+                println!();
+                println!("Stopping.");
+                break Ok(());
+            }
+        };
+
+        let notification = match pushed {
+            Ok(Some(notification)) => notification,
+            Ok(None) => {
+                if !link.connected().await {
+                    break Err("the charger dropped the link".to_string());
+                }
+                continue;
+            }
+            Err(error) => break Err(error.to_string()),
+        };
+
+        heard += 1;
+        if recording.is_some() {
+            capture.events.push(Event::pushed(&notification));
+        }
+
+        for frame in reassembler.push(&notification.value) {
+            let checked = ovonic::checksum_ok(&frame);
+            if options.raw {
+                report::frame(
+                    notification.at,
+                    &notification.characteristic,
+                    &frame,
+                    Some(checked),
+                );
+            }
+            if !checked {
+                println!("  a frame arrived with a bad checksum, ignoring it");
+                continue;
+            }
+            if let Some(info) = ovonic::parse_system_info(&frame) {
+                report::system_info(&info);
+                continue;
+            }
+            if let Some(channel) = ovonic::parse_status(&frame, balance_ports) {
+                report::reading(&channel, ovonic::parse_input(&frame), notification.at);
+            }
+        }
+    };
+
+    link.disconnect().await.ok();
+
+    println!();
+    println!("Heard {heard} notification(s).");
+    if reassembler.discarded() > 0 {
+        println!(
+            "{} byte(s) arrived outside any frame.",
+            reassembler.discarded()
+        );
+    }
+
+    if let Some((path, _)) = recording {
+        std::fs::write(&path, capture.render())
+            .map_err(|error| format!("could not write {path}: {error}"))?;
+        println!();
+        println!("Wrote {} event(s) to {path}.", capture.events.len());
+    }
+
+    outcome
+}
+
+/// Try to work out a field map from what has arrived so far.
+///
+/// Prints what it found either way. A failure to infer anything is not a
+/// failure of the run: it usually means no pack was on charge, and saying so is
+/// more use than silence.
+fn learn(seen: &[(String, Vec<u8>)], base: Profile) -> Option<Profile> {
+    let groups = group(seen, Some(0));
+    let biggest = groups.first()?;
+    let analysis = analyse(biggest);
+    let message = infer(&analysis, biggest.opcode, biggest.len);
+
+    println!();
+    match &message {
+        Some(_) => {
+            println!("--- after {} frames, a guess at the layout ---", seen.len());
+            report::analysis(&analysis);
+            println!();
+            println!("Decoding on that guess from here. Every line below says so.");
+        }
+        None => {
+            println!(
+                "--- after {} frames, no layout could be guessed ---",
+                seen.len()
+            );
+            println!("No run of cell voltages turned up. If a pack is on charge, the cells are");
+            println!("not two byte millivolts, and `chargedeck capture` then `analyze` is the");
+            println!("way to find out what they are instead.");
+        }
+    }
+    println!();
+
+    Some(base.with_message(message?))
+}
+
+/// Analyse a capture, with no radio involved.
+fn analyze(path: &str) -> Result<(), String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|error| format!("could not read {path}: {error}"))?;
+    let capture = Capture::parse(&text).map_err(|error| format!("{path}: {error}"))?;
+
+    let events: Vec<&Event> = capture.from_device().collect();
+    if events.is_empty() {
+        return Err(format!("{path} holds nothing the charger sent"));
+    }
+
+    println!("{path}");
+    if let Some(device) = &capture.device {
+        println!("  device: {device}");
+    }
+    if let Some(recorded) = &capture.recorded {
+        println!("  recorded: {recorded}");
+    }
+    let span = events
+        .last()
+        .map(|event| event.at)
+        .unwrap_or(Duration::ZERO);
+    println!(
+        "  {} event(s) from the charger over {:.1} seconds",
+        events.len(),
+        span.as_secs_f64()
+    );
+    let sent = capture
+        .events
+        .iter()
+        .filter(|event| event.direction == Direction::ToDevice)
+        .count();
+    if sent > 0 {
+        println!("  {sent} event(s) were sent to it");
+    }
+
+    let payloads: Vec<Vec<u8>> = events.iter().map(|event| event.bytes.clone()).collect();
+
+    println!();
+    println!("Framing:");
+    let framings = guess_framing(&payloads);
+    report::framing(&framings);
+
+    println!();
+    println!("Integrity check:");
+    report::checksums(&guess_checksum(&payloads));
+
+    // Group on the first byte. Where a sync pattern was found, the message type
+    // is the byte after it instead.
+    let opcode_at = framings
+        .first()
+        .map(|guess| guess.framing.sync.len())
+        .unwrap_or(0);
+    let frames: Vec<(String, Vec<u8>)> = events
+        .iter()
+        .map(|event| (short(&event.characteristic), event.bytes.clone()))
+        .collect();
+
+    println!();
+    println!("Message types, commonest first:");
+    for shape in group(&frames, Some(opcode_at)) {
+        report::analysis(&analyse(&shape));
+    }
+
+    println!();
+    println!("A finding worth keeping goes in docs/protocol.md, with this capture named.");
+    Ok(())
+}
+
+/// Run a capture back through the decoder.
+async fn replay(options: &Options, path: &str, live: bool) -> Result<(), String> {
+    let text =
+        std::fs::read_to_string(path).map_err(|error| format!("could not read {path}: {error}"))?;
+    let capture = Capture::parse(&text).map_err(|error| format!("{path}: {error}"))?;
+    let mut link = Replay::new(&capture).paced(live);
+    link.connect().await.map_err(|error| error.to_string())?;
+
+    println!(
+        "Replaying {path}{}.",
+        if live { " at the original pace" } else { "" }
+    );
+    println!();
+
+    let mut decoder = Decoder::new(Profile::x1_ultra());
+    let mut seen: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut learned = false;
+
+    while let Ok(Some(notification)) = link.next(Duration::ZERO).await {
+        seen.push((
+            short(&notification.characteristic),
+            notification.value.clone(),
+        ));
+        for reading in decoder.push(notification.characteristic, &notification.value) {
+            match reading {
+                Reading::Decoded {
+                    snapshot,
+                    inferred,
+                    checked,
+                } => {
+                    if options.raw {
+                        report::frame(
+                            notification.at,
+                            &notification.characteristic,
+                            &notification.value,
+                            checked,
+                        );
+                    }
+                    if !snapshot.is_empty() {
+                        report::snapshot(&snapshot, inferred, notification.at);
+                    }
+                }
+                Reading::Unknown {
+                    characteristic,
+                    bytes,
+                    checked,
+                } => {
+                    if options.raw || decoder.profile().is_blank() {
+                        report::frame(notification.at, &characteristic, &bytes, checked);
+                    }
+                }
+            }
+        }
+        if !learned && options.learn_after > 0 && seen.len() >= options.learn_after {
+            learned = true;
+            if let Some(profile) = learn(&seen, decoder.profile().clone()) {
+                decoder.adopt(profile);
+            }
+        }
+    }
+
+    println!();
+    println!("Replayed {} event(s).", seen.len());
+    Ok(())
+}
+
+/// Take one reading and either print it or write it.
+async fn snapshot_once(options: &Options, out: Option<&str>) -> Result<(), String> {
+    let outcome = snapshot::sample(options).await;
+    let json = match &outcome {
+        Ok(sample) => snapshot::to_json(sample, None),
+        // A charger that is switched off is news, not an absence of news. The
+        // widget needs to be told, or it goes on showing the last reading with
+        // nothing to say how old it is, and a charger that finished looks
+        // exactly like a charger that is unplugged.
+        Err(error) => snapshot::to_json(&snapshot::Sample::default(), Some(error)),
+    };
+    match out {
+        Some(path) => {
+            snapshot::write_atomically(path, &json)?;
+            match &outcome {
+                Ok(_) => println!("Wrote {path}."),
+                Err(error) => println!("Wrote {path}, recording the failure: {error}"),
+            }
+        }
+        None => println!("{json}"),
+    }
+    // Still an error for the shell, even though the file was written.
+    outcome.map(|_| ())
+}
+
+/// Keep taking readings, for the desktop widget to read.
+///
+/// A failed pass is written out as a failure rather than skipped. A widget
+/// showing a reading from an hour ago, with nothing to say it is stale, is
+/// worse than one that admits it cannot reach the charger: the first looks
+/// like a charger sitting idle, which is exactly what a finished charge looks
+/// like too.
+async fn agent(options: &Options, out: &str) -> Result<(), String> {
+    println!(
+        "Reading every {:.0}s into {out}. Ctrl-C to stop.",
+        options.every.as_secs_f64()
+    );
+    let mut passes = 0u64;
+    let mut failures = 0u64;
+    loop {
+        let json = match snapshot::sample(options).await {
+            Ok(sample) => {
+                passes += 1;
+                snapshot::to_json(&sample, None)
+            }
+            Err(error) => {
+                failures += 1;
+                eprintln!("pass failed: {error}");
+                snapshot::to_json(&snapshot::Sample::default(), Some(&error))
+            }
+        };
+        // Being unable to write is fatal, unlike being unable to read the
+        // charger. Nothing downstream would ever see anything again, so
+        // carrying on would be pretending to work.
+        snapshot::write_atomically(out, &json)?;
+
+        tokio::select! {
+            _ = tokio::time::sleep(options.every) => {}
+            _ = tokio::signal::ctrl_c() => {
+                println!();
+                println!("Stopping after {passes} good pass(es) and {failures} failure(s).");
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Walk a list of candidate request frames on one connection.
+///
+/// One connection for the whole list, because connecting is the slow part and
+/// a charger that needs a request needs it on the link that is already up. A
+/// frame that produces a notification is reported with its own bytes next to
+/// the reply, which is the whole finding.
+async fn probe(options: &Options, sweep: bool, recording: Option<&str>) -> Result<(), String> {
+    let mut candidates = chargedeck_x1::probe::candidates();
+    if sweep {
+        candidates.extend(chargedeck_x1::probe::zero_f_sweep());
+        candidates.extend(chargedeck_x1::probe::byte_sweep());
+    }
+    if let Some(from) = options.from {
+        let before = candidates.len();
+        candidates.retain(|candidate| candidate.bytes.contains(&from));
+        println!(
+            "Starting from {from:#04X}: {} of {before} candidate(s) contain that byte.",
+            candidates.len()
+        );
+    }
+
+    let mut link = radio(options).await?;
+    println!("Looking for {}.", target(options));
+    link.connect().await.map_err(|error| error.to_string())?;
+    let name = link
+        .name()
+        .await
+        .unwrap_or_else(|| "an unnamed device".to_string());
+
+    let writable: Vec<Uuid> = link
+        .survey()
+        .iter()
+        .filter(|characteristic| characteristic.properties.writable())
+        .map(|characteristic| characteristic.uuid)
+        .collect();
+    let Some(destination) = writable.first().copied() else {
+        link.disconnect().await.ok();
+        return Err(
+            "nothing on this device is writable, so it cannot be asked anything".to_string(),
+        );
+    };
+
+    let subscribed = link
+        .subscribe_all()
+        .await
+        .map_err(|error| error.to_string())?;
+    if subscribed.is_empty() {
+        link.disconnect().await.ok();
+        return Err(
+            "nothing on this device can notify, so a reply has nowhere to arrive".to_string(),
+        );
+    }
+
+    println!(
+        "Connected to {name}. Writing to {}, listening on {}.",
+        short(&destination),
+        subscribed.iter().map(short).collect::<Vec<_>>().join(" ")
+    );
+    println!(
+        "{} candidate(s), {:.0} ms each. Ctrl-C to stop.",
+        candidates.len(),
+        PROBE_LISTEN.as_secs_f64() * 1000.0
+    );
+    println!();
+
+    let mut capture = Capture {
+        device: Some(format!("{name} [probe]")),
+        recorded: Some(stamp::now()),
+        events: Vec::new(),
+    };
+    let mut answered: Vec<(String, Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+    let mut last_accepted: Option<(String, Vec<u8>)> = None;
+    let started = Instant::now();
+
+    for candidate in candidates {
+        if tokio::time::timeout(Duration::ZERO, tokio::signal::ctrl_c())
+            .await
+            .is_ok()
+        {
+            println!("Stopping.");
+            break;
+        }
+
+        if let Err(error) = link.write(&destination, &candidate.bytes).await {
+            // Two very different failures wear the same words here. A charger
+            // refusing one frame is a fact about that frame and the sweep
+            // should go on. A charger that has dropped the link will refuse
+            // everything, and carrying on buries the one line that matters:
+            // the last frame it accepted before it went away.
+            if !link.connected().await {
+                println!("  {:<34} the link is gone", candidate.name);
+                println!();
+                println!(
+                    "The charger dropped the link after {:.1} seconds.",
+                    started.elapsed().as_secs_f64()
+                );
+                match &last_accepted {
+                    Some((name, bytes)) => {
+                        println!(
+                            "The last frame it accepted was {name}: {}.",
+                            chargedeck_ble::hex(bytes)
+                        );
+                        println!(
+                            "Whether that frame caused it or the module simply timed out is the"
+                        );
+                        println!(
+                            "next question: rerun with --from to start at that frame, and if the"
+                        );
+                        println!(
+                            "link survives it, the cause was the clock rather than the command."
+                        );
+                    }
+                    None => println!("It accepted nothing at all first."),
+                }
+                break;
+            }
+            println!("  {:<34} refused: {error}", candidate.name);
+            continue;
+        }
+        last_accepted = Some((candidate.name.clone(), candidate.bytes.clone()));
+        capture.events.push(Event {
+            at: started.elapsed(),
+            direction: Direction::ToDevice,
+            characteristic: destination,
+            bytes: candidate.bytes.clone(),
+        });
+
+        let mut replies = Vec::new();
+        let listen_until = Instant::now() + PROBE_LISTEN;
+        while Instant::now() < listen_until {
+            match link.next(listen_until - Instant::now()).await {
+                Ok(Some(notification)) => {
+                    replies.push(notification.value.clone());
+                    capture.events.push(Event::pushed(&notification));
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    link.disconnect().await.ok();
+                    return Err(format!(
+                        "the link failed while probing {}: {error}",
+                        candidate.name
+                    ));
+                }
+            }
+        }
+
+        if replies.is_empty() {
+            continue;
+        }
+        println!(
+            "  {:<34} {} -> {} repl{}",
+            candidate.name,
+            chargedeck_ble::hex(&candidate.bytes),
+            replies.len(),
+            if replies.len() == 1 { "y" } else { "ies" }
+        );
+        for reply in &replies {
+            println!("      {}", chargedeck_ble::hex(reply));
+        }
+        answered.push((candidate.name.clone(), candidate.bytes.clone(), replies));
+    }
+
+    link.disconnect().await.ok();
+
+    println!();
+    if answered.is_empty() {
+        println!("Nothing answered.");
+        println!();
+        println!("Two things that would explain it. The charger may only talk while a program");
+        println!("is running, in which case start a charge and use `chargedeck capture`. Or the");
+        println!("request is not in this list, in which case --sweep tries 512 more, and the");
+        println!("vendor app is the one thing that definitely knows the answer.");
+    } else {
+        println!("{} candidate(s) got an answer:", answered.len());
+        for (name, sent, replies) in &answered {
+            println!(
+                "  {name}: wrote {}, heard {} repl{}",
+                chargedeck_ble::hex(sent),
+                replies.len(),
+                if replies.len() == 1 { "y" } else { "ies" }
+            );
+        }
+        println!();
+        println!("That is the request frame. Record a charge with it in hand and the field");
+        println!("map follows: chargedeck capture captures/charge.txt");
+    }
+
+    if let Some(path) = recording {
+        std::fs::write(path, capture.render())
+            .map_err(|error| format!("could not write {path}: {error}"))?;
+        println!();
+        println!("Wrote {} event(s) to {path}.", capture.events.len());
+    }
+
+    Ok(())
+}
+
+/// Write bytes to the charger and print whatever it says back.
+async fn poke(options: &Options, frames: &[Vec<u8>], to: Option<&str>) -> Result<(), String> {
+    let mut link = radio(options).await?;
+    println!("Looking for {}.", target(options));
+    link.connect().await.map_err(|error| error.to_string())?;
+
+    let writable: Vec<Uuid> = link
+        .survey()
+        .iter()
+        .filter(|characteristic| characteristic.properties.writable())
+        .map(|characteristic| characteristic.uuid)
+        .collect();
+
+    let destination = match to {
+        Some(wanted) => {
+            let wanted = chargedeck_ble::capture::parse_uuid(wanted)?;
+            if !writable.contains(&wanted) {
+                link.disconnect().await.ok();
+                return Err(format!(
+                    "{} is not writable on this device. Writable: {}",
+                    short(&wanted),
+                    if writable.is_empty() {
+                        "nothing".to_string()
+                    } else {
+                        writable.iter().map(short).collect::<Vec<_>>().join(" ")
+                    }
+                ));
+            }
+            wanted
+        }
+        None => match writable.as_slice() {
+            [only] => *only,
+            [] => {
+                link.disconnect().await.ok();
+                return Err("nothing on this device is writable".to_string());
+            }
+            many => {
+                link.disconnect().await.ok();
+                return Err(format!(
+                    "there are {} writable characteristics, so say which with --to: {}",
+                    many.len(),
+                    many.iter().map(short).collect::<Vec<_>>().join(" ")
+                ));
+            }
+        },
+    };
+
+    // Subscribe before writing, or a fast reply is gone before anything is
+    // listening for it.
+    let subscribed = link
+        .subscribe_all()
+        .await
+        .map_err(|error| error.to_string())?;
+    for (index, bytes) in frames.iter().enumerate() {
+        println!(
+            "Writing {} to {}.",
+            chargedeck_ble::hex(bytes),
+            short(&destination)
+        );
+        link.write(&destination, bytes)
+            .await
+            .map_err(|error| error.to_string())?;
+
+        // Listen between frames rather than only after the last one. A reply
+        // to the password frame arrives before the poll goes out, and
+        // attributing it to the poll would be the wrong conclusion drawn from
+        // the right bytes.
+        if index + 1 < frames.len() {
+            let until = Instant::now() + BETWEEN_FRAMES;
+            while Instant::now() < until {
+                match link.next(until - Instant::now()).await {
+                    Ok(Some(notification)) => report::frame(
+                        notification.at,
+                        &notification.characteristic,
+                        &notification.value,
+                        None,
+                    ),
+                    Ok(None) => break,
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+        }
+    }
+
+    if subscribed.is_empty() {
+        println!("Nothing can notify, so there is nothing to listen for.");
+        link.disconnect().await.ok();
+        return Ok(());
+    }
+
+    println!(
+        "Listening {:.0} seconds for a reply.",
+        POKE_LISTEN.as_secs_f64()
+    );
+    println!();
+    let started = Instant::now();
+    let mut replies = 0usize;
+    while started.elapsed() < POKE_LISTEN {
+        match link.next(SLICE).await {
+            Ok(Some(notification)) => {
+                replies += 1;
+                report::frame(
+                    notification.at,
+                    &notification.characteristic,
+                    &notification.value,
+                    None,
+                );
+            }
+            Ok(None) => continue,
+            Err(error) => {
+                link.disconnect().await.ok();
+                return Err(error.to_string());
+            }
+        }
+    }
+
+    link.disconnect().await.ok();
+    println!();
+    match replies {
+        0 => {
+            println!("No reply. The write was accepted, which on a characteristic that writes");
+            println!("with a response means the charger took the bytes and said nothing, so");
+            println!("either the command was wrong or its reply goes somewhere else.");
+        }
+        count => println!("{count} notification(s) came back."),
+    }
+    Ok(())
+}
