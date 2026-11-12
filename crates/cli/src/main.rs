@@ -48,6 +48,30 @@ use args::{Command, Options};
 /// charger that has nothing to say.
 const SLICE: Duration = Duration::from_millis(250);
 
+/// How many times to try a reading before calling the pass a failure.
+///
+/// Three. A single scan right after a disconnect finds the charger perhaps a
+/// third of the time: the host stack's cached view of what is in range goes
+/// stale the moment a link drops, and the charger itself takes a moment to
+/// start advertising again. One attempt per minute therefore reports a
+/// charger that is sitting right there as unreachable, which is worse than
+/// useless because the widget dims and claims the reading is stale.
+const PASS_ATTEMPTS: u32 = 3;
+
+/// How long to wait before trying again within one pass.
+const BETWEEN_ATTEMPTS: Duration = Duration::from_secs(3);
+
+/// How many passes must fail in a row before the failure is published.
+///
+/// Three, so roughly three minutes of silence. Below that a miss is almost
+/// always the host stack losing sight of a charger that is sitting right
+/// there, and replacing a good reading with an error over it makes the widget
+/// blink to "no reading" and back. The last good reading simply stays put
+/// instead, ageing on its own timestamp, which is what the widget's staleness
+/// badge is for. Past this many the charger really is unreachable and saying
+/// so is the honest answer.
+const FAILURES_BEFORE_REPORTING: u32 = 3;
+
 /// How long to wait for an answer to each handshake frame.
 ///
 /// The password reply came back in 300 ms and system information in 130 ms,
@@ -642,22 +666,49 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
     );
     let mut passes = 0u64;
     let mut failures = 0u64;
+    let mut consecutive = 0u32;
     loop {
-        let json = match snapshot::sample(options).await {
+        let mut attempt = 0;
+        let outcome = loop {
+            attempt += 1;
+            match snapshot::sample(options).await {
+                Ok(sample) => break Ok(sample),
+                Err(error) if attempt < PASS_ATTEMPTS => {
+                    eprintln!("attempt {attempt} failed: {error}");
+                    tokio::time::sleep(BETWEEN_ATTEMPTS).await;
+                }
+                Err(error) => break Err(error),
+            }
+        };
+
+        match &outcome {
             Ok(sample) => {
                 passes += 1;
-                snapshot::to_json(&sample, None)
+                consecutive = 0;
+                // Being unable to write is fatal, unlike being unable to read
+                // the charger. Nothing downstream would ever see anything
+                // again, so carrying on would be pretending to work.
+                snapshot::write_atomically(out, &snapshot::to_json(sample, None))?;
             }
             Err(error) => {
                 failures += 1;
-                eprintln!("pass failed: {error}");
-                snapshot::to_json(&snapshot::Sample::default(), Some(&error))
+                consecutive += 1;
+                eprintln!(
+                    "pass failed after {PASS_ATTEMPTS} attempts ({consecutive} in a row): {error}"
+                );
+                if consecutive >= FAILURES_BEFORE_REPORTING {
+                    snapshot::write_atomically(
+                        out,
+                        &snapshot::to_json(&snapshot::Sample::default(), Some(error)),
+                    )?;
+                } else {
+                    // Leave the last good reading in place. It carries its
+                    // own timestamp, so it ages into stale by itself if the
+                    // charger really has gone away.
+                    eprintln!("keeping the last good reading");
+                }
             }
-        };
-        // Being unable to write is fatal, unlike being unable to read the
-        // charger. Nothing downstream would ever see anything again, so
-        // carrying on would be pretending to work.
-        snapshot::write_atomically(out, &json)?;
+        }
 
         tokio::select! {
             _ = tokio::time::sleep(options.every) => {}

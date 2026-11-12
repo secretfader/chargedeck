@@ -92,6 +92,15 @@ launchd job has no way to ask for Bluetooth access at all. The widget extension
 is sandboxed, because extensions always are, which is the whole reason the
 shared container exists.
 
+**A single missed reading does not blank the widget.** Bluetooth discovery is
+unreliable enough that one failed scan says almost nothing about whether the
+charger is there: the host stack loses sight of a device that is sitting on the
+desk fairly often, especially just after a disconnect. So each pass tries three
+times, and a pass that still fails leaves the previous reading alone. Only
+after three failed passes in a row, about three minutes, does the agent publish
+a failure. Before that the last good reading simply ages on its own timestamp,
+which is what the staleness badge is for.
+
 **The JSON file gets replaced, never written in place.** The widget can read at
 any moment, including halfway through a write, and half a JSON file is a parse
 error. A parse error in a widget isn't an error message, it's a blank rectangle
