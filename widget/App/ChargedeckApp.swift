@@ -411,7 +411,7 @@ struct MenuContent: View {
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text("Call this charger")
+                Text("Name")
                     .font(.caption)
                 TextField(agent.state?.name ?? "Charger", text: $agent.displayName)
                     .textFieldStyle(.roundedBorder)
@@ -423,7 +423,7 @@ struct MenuContent: View {
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text("Find a device whose name contains")
+                Text("Device name contains")
                     .font(.caption)
                 TextField("X1", text: $agent.nameFilter)
                     .textFieldStyle(.roundedBorder)
