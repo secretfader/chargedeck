@@ -1,0 +1,88 @@
+name: Chargedeck
+options:
+  bundleIdPrefix: com.secretfader
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    DEVELOPMENT_TEAM: 9V73723QAP
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_HARDENED_RUNTIME: YES
+
+targets:
+  Chargedeck:
+    type: application
+    platform: macOS
+    sources:
+      - path: App
+      - path: Shared
+      - path: Agent/chargedeck
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.secretfader.chargedeck
+        INFOPLIST_KEY_NSHumanReadableCopyright: ""
+        INFOPLIST_KEY_LSUIElement: NO
+        # Deliberately not sandboxed. The app's job is to run the chargedeck
+        # agent as a child process so that Bluetooth permission is attributed
+        # to this app, which has a window to explain itself in. A sandboxed
+        # app cannot spawn an arbitrary executable, and a launchd agent has no
+        # way to ask for Bluetooth access.
+        ENABLE_APP_SANDBOX: NO
+    entitlements:
+      path: App/Chargedeck.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - 9V73723QAP.com.secretfader.chargedeck
+    info:
+      path: App/Info.plist
+      properties:
+        CFBundleDisplayName: Chargedeck
+        NSBluetoothAlwaysUsageDescription: Chargedeck reads your charger's status over Bluetooth.
+    dependencies:
+      - target: ChargedeckWidget
+        embed: true
+    preBuildScripts:
+      # Build the Rust agent and stage it where the Copy Resources phase will
+      # pick it up. This has to happen before Xcode seals the bundle: a script
+      # that drops a file in afterwards invalidates the app's own signature,
+      # which is exactly what the obvious postBuildScript did.
+      - name: Build and stage the chargedeck agent
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+          cd "$SRCROOT/.."
+          "${HOME}/.cargo/bin/cargo" build --release
+          cp -f target/release/chargedeck "$SRCROOT/Agent/chargedeck"
+          codesign --force --options runtime --timestamp=none \
+            --sign "${EXPANDED_CODE_SIGN_IDENTITY}" "$SRCROOT/Agent/chargedeck"
+
+  ChargedeckWidget:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Widget
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.secretfader.chargedeck.widget
+        # A widget extension is always sandboxed, which is why the shared
+        # container exists: it is the only place both sides can see.
+        ENABLE_APP_SANDBOX: YES
+    entitlements:
+      path: Widget/ChargedeckWidget.entitlements
+      properties:
+        com.apple.security.app-sandbox: true
+        com.apple.security.application-groups:
+          - 9V73723QAP.com.secretfader.chargedeck
+    info:
+      path: Widget/Info.plist
+      properties:
+        CFBundleDisplayName: Charger
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension

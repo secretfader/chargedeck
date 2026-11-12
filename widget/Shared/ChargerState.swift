@@ -1,0 +1,166 @@
+import Foundation
+
+/// The charger as the agent last saw it.
+///
+/// This mirrors the JSON that `chargedeck agent` writes, field for field.
+/// Every reading is optional because the charger genuinely reports "no
+/// reading" for most of them when nothing is plugged in, and the difference
+/// matters: a channel with no pack has no percentage, which is not the same
+/// as a pack sitting at nought percent.
+struct ChargerState: Codable {
+    var schema: Int
+    var updated: String
+    var ok: Bool
+    var error: String?
+    var name: String?
+    var device: Device?
+    var input: Input?
+    var channels: [Channel]
+
+    struct Device: Codable {
+        var firmware: String
+        var hardware: String
+        var id: String
+        var channels: Int
+        var balancePorts: Int
+        var maxCurrentMa: Int
+
+        enum CodingKeys: String, CodingKey {
+            case firmware, hardware, id, channels
+            case balancePorts = "balance_ports"
+            case maxCurrentMa = "max_current_ma"
+        }
+    }
+
+    struct Input: Codable {
+        var voltageMv: Int?
+        var powerW: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case voltageMv = "voltage_mv"
+            case powerW = "power_w"
+        }
+    }
+
+    struct Channel: Codable, Identifiable {
+        var label: String
+        var index: Int
+        var activity: String
+        var chemistry: String
+        var packMv: Int?
+        var currentMa: Int?
+        var powerW: Int?
+        var socPercent: Int?
+        var chargeMah: Int?
+        var elapsedS: Int?
+        var tempDc: Int?
+        var setCells: Int?
+        var cells: Int
+        var cellsMv: [Int]
+        var spreadMv: Int?
+        var resistanceTenthsMohm: [Int]
+        var targetMv: Int?
+        var targetMa: Int?
+        var busy: Bool
+
+        var id: Int { index }
+
+        enum CodingKeys: String, CodingKey {
+            case label, index, activity, chemistry, cells, busy
+            case packMv = "pack_mv"
+            case currentMa = "current_ma"
+            case powerW = "power_w"
+            case socPercent = "soc_percent"
+            case chargeMah = "charge_mah"
+            case elapsedS = "elapsed_s"
+            case tempDc = "temp_dc"
+            case setCells = "set_cells"
+            case cellsMv = "cells_mv"
+            case spreadMv = "spread_mv"
+            case resistanceTenthsMohm = "resistance_tenths_mohm"
+            case targetMv = "target_mv"
+            case targetMa = "target_ma"
+        }
+    }
+}
+
+extension ChargerState {
+    /// When the agent took this reading.
+    var updatedAt: Date? {
+        ISO8601DateFormatter().date(from: updated)
+    }
+
+    /// Whether this reading is too old to show as current.
+    ///
+    /// Three minutes, against an agent that reads every minute. A widget
+    /// showing a stale reading with nothing to say it is stale is worse than
+    /// one that admits it: a charger that finished and a charger that is
+    /// unreachable both look like a charger sitting idle.
+    func isStale(now: Date = Date()) -> Bool {
+        guard let updatedAt else { return true }
+        return now.timeIntervalSince(updatedAt) > 180
+    }
+
+    /// The channel worth putting on a small widget.
+    ///
+    /// A busy one if there is one, otherwise the first. On a dual charger with
+    /// one pack on it, that is the pack.
+    var headline: Channel? {
+        channels.first(where: { $0.busy }) ?? channels.first
+    }
+
+    /// Every channel actually doing something.
+    var busyChannels: [Channel] {
+        channels.filter(\.busy)
+    }
+}
+
+extension ChargerState.Channel {
+    /// Volts, for display.
+    var volts: Double? { packMv.map { Double($0) / 1000 } }
+    /// Amps, for display.
+    var amps: Double? { currentMa.map { Double($0) / 1000 } }
+    /// Degrees, for display.
+    var celsius: Double? { tempDc.map { Double($0) / 10 } }
+
+    /// Per cell resistance in milliohms. The wire carries tenths.
+    var resistanceMohm: [Double] { resistanceTenthsMohm.map { Double($0) / 10 } }
+
+    /// The elapsed time as a clock, which is how the charger shows it.
+    var clock: String? {
+        guard let elapsedS else { return nil }
+        let hours = elapsedS / 3600
+        let minutes = (elapsedS % 3600) / 60
+        let seconds = elapsedS % 60
+        return hours > 0
+            ? String(format: "%d:%02d:%02d", hours, minutes, seconds)
+            : String(format: "%d:%02d", minutes, seconds)
+    }
+
+    /// How full, from 0 to 1, for the ring.
+    var fraction: Double? {
+        socPercent.map { min(max(Double($0) / 100, 0), 1) }
+    }
+}
+
+/// Where the agent and the widget meet.
+enum SharedStore {
+    /// The App Group both sides are entitled to.
+    static let groupID = "9V73723QAP.com.secretfader.chargedeck"
+
+    /// The shared container, or nil when the entitlement is missing.
+    static var containerURL: URL? {
+        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID)
+    }
+
+    /// The file the agent writes and the widget reads.
+    static var stateURL: URL? {
+        containerURL?.appendingPathComponent("state.json")
+    }
+
+    /// Read the last reading, if there is one.
+    static func load() -> ChargerState? {
+        guard let stateURL, let data = try? Data(contentsOf: stateURL) else { return nil }
+        return try? JSONDecoder().decode(ChargerState.self, from: data)
+    }
+}

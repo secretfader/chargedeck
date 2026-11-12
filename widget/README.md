@@ -1,0 +1,96 @@
+# The desktop widget
+
+A real macOS widget, the kind you add from the desktop widget gallery next to
+Weather and Calendar. It shows what your charger is doing without you opening
+anything.
+
+```sh
+cd widget
+xcodegen generate
+xcodebuild -project Chargedeck.xcodeproj -scheme Chargedeck \
+    -configuration Debug -derivedDataPath build -allowProvisioningUpdates build
+cp -R build/Build/Products/Debug/Chargedeck.app /Applications/
+open /Applications/Chargedeck.app
+```
+
+Then click **Start agent**, and add the widget from the desktop: right click the
+desktop, choose Edit Widgets, and look for **Chargedeck**.
+
+## Why There Are Three Pieces
+
+A widget can't talk to your charger. WidgetKit wakes an extension up, gives it
+a moment to draw, and puts it away again, so it can't hold a Bluetooth link and
+it can't sit waiting the second or so the charger takes to answer. Something
+longer lived has to own the radio.
+
+So the work splits three ways, and each piece does the thing it's actually good
+at:
+
+| Piece | Job |
+| --- | --- |
+| `chargedeck agent` | Owns the Bluetooth link. Reads the charger once a minute, writes JSON. |
+| `Chargedeck.app` | Runs the agent, and nudges the widget whenever the JSON changes. |
+| `ChargedeckWidget` | Reads that JSON and draws it. Nothing else. |
+
+They meet in an App Group container, which is the only directory both a
+sandboxed widget extension and an ordinary process can see:
+
+```
+~/Library/Group Containers/9V73723QAP.com.secretfader.chargedeck/state.json
+```
+
+## Three Decisions Worth Knowing About
+
+**The agent lets go of the charger between readings.** The charger takes one
+Bluetooth connection at a time, so an agent that held on would lock your phone
+app out of your own charger for as long as it ran. Connecting, reading both
+channels and disconnecting costs a few seconds per pass and gives the phone
+every gap in between. The worst case is a reading that's a minute old, which is
+the right way to be wrong.
+
+**The app isn't sandboxed, and that's deliberate.** It has to launch the agent
+as a child process so that Bluetooth permission gets attributed to an app with
+a window to explain itself in. A sandboxed app can't spawn an executable, and a
+launchd job has no way to ask for Bluetooth access at all. The widget extension
+is sandboxed, because extensions always are, which is the whole reason the
+shared container exists.
+
+**The JSON file gets replaced, never written in place.** The widget can read at
+any moment, including halfway through a write, and half a JSON file is a parse
+error. A parse error in a widget isn't an error message, it's a blank rectangle
+on your desktop. Writing a temporary file and renaming it over the old one
+makes the swap atomic, so a reader gets either the old reading or the new one.
+
+## What It Shows
+
+The small size gives you the channel that's actually doing something: a state
+of charge ring, the status, volts and amps, and the cell count with the spread
+underneath.
+
+The medium size adds the second channel, the supply voltage, power, and the
+clock.
+
+Nothing is ever drawn as zero when the charger said it didn't know. A channel
+with no pack on it has no percentage, and showing that as 0% would claim a flat
+pack that isn't there, so it shows `--` instead. If the reading goes stale, more
+than three minutes old, the whole thing dims and a clock badge appears. A
+charger that finished and a charger that's unreachable both look like a charger
+sitting idle, and the widget should never let those two be confused.
+
+Status has a colour, but it never has only a colour. Every state shows an icon
+and the word as well.
+
+## If Something's Wrong
+
+**The widget says "No reading".** The agent hasn't written anything yet. Open
+the app and check it says `agent running`.
+
+**macOS asks for Bluetooth the first time.** Say yes. If you miss the prompt,
+it's System Settings, Privacy and Security, Bluetooth.
+
+**The agent can't find the charger.** Check `chargedeck scan` from a terminal
+first. If the phone app is connected, the charger won't accept a second
+connection, so close it.
+
+**The widget doesn't appear in the gallery.** The app has to have been launched
+at least once from `/Applications`.
