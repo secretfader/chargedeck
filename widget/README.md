@@ -34,7 +34,8 @@ agent. Settings live under the disclosure triangle:
 | Setting | What it does |
 | --- | --- |
 | Read every | 10 to 300 seconds between readings. Changing it restarts the agent. |
-| Charger name contains | Which device to look for. `X1` by default. |
+| Call this charger | What you call it, shown in the menu and on the widget. |
+| Find a device whose name contains | Which device to look for. `X1` by default. |
 | Start reading when the app opens | On by default. |
 | Open Chargedeck at login | Registers the app as a login item. |
 | Agent | Which binary to run. The bundled one by default. |
@@ -96,8 +97,15 @@ The small size gives you the channel that's actually doing something: a state
 of charge ring, the status, volts and amps, and the cell count with the spread
 underneath.
 
-The medium size adds the second channel, the supply voltage, power, and the
-clock.
+Both channels are drawn identically, side by side, through the same component.
+The small size has room for only one, so it shows whichever is busy and falls
+back to channel A, but it draws that channel exactly as the medium size does.
+
+The two name settings do different jobs and it's worth keeping them straight.
+**Call this charger** is yours, and it's what you see. **Find a device whose
+name contains** is how the agent picks the charger out of a Bluetooth scan, and
+it has to match what the charger actually advertises, which is something like
+`X1 Ultra Ae263`.
 
 Nothing is ever drawn as zero when the charger said it didn't know. A channel
 with no pack on it has no percentage, and showing that as 0% would claim a flat

@@ -29,6 +29,16 @@ final class AgentController: ObservableObject {
         }
     }
 
+    /// What the owner calls this charger, shown in the menu and the widget.
+    @Published var displayName: String {
+        didSet {
+            SharedStore.displayName = displayName
+            // The widget reads this from the shared defaults, so it has to be
+            // told, or the name only changes where the app can see it.
+            WidgetCenter.shared.reloadTimelines(ofKind: "ChargedeckWidget")
+        }
+    }
+
     /// Only consider chargers whose advertised name contains this.
     @Published var nameFilter: String {
         didSet {
@@ -51,6 +61,7 @@ final class AgentController: ObservableObject {
             ?? AgentController.findBinary()
             ?? ""
         interval = defaults.object(forKey: "interval") as? Int ?? 60
+        displayName = SharedStore.displayName ?? ""
         nameFilter = defaults.string(forKey: "nameFilter") ?? "X1"
         autoStart = defaults.object(forKey: "autoStart") as? Bool ?? true
         state = SharedStore.load()
@@ -255,8 +266,26 @@ struct MenuBarLabel: View {
 }
 
 /// One channel, summarised for the dropdown.
+///
+/// Every channel gets the same rows in the same order, whether or not it has
+/// anything to report. Rows that appear and disappear per channel make the two
+/// halves of a dual charger impossible to compare, and make the whole menu
+/// jump about as one of them starts or finishes.
 struct ChannelRow: View {
     let channel: ChargerState.Channel
+
+    private var volts: String {
+        channel.volts.map { String(format: "%.3f V", $0) } ?? "--"
+    }
+    private var amps: String {
+        channel.amps.map { String(format: "%.2f A", $0) } ?? "--"
+    }
+    private var cells: String {
+        channel.cells > 0 ? "\(channel.cells)S" : "--"
+    }
+    private var spread: String {
+        channel.spreadMv.map { "\($0) mV" } ?? "--"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -265,22 +294,16 @@ struct ChannelRow: View {
                     .font(.callout.weight(.semibold))
                 StatusPill(activity: channel.activity)
                 Spacer(minLength: 0)
-                if let percent = channel.socPercent {
-                    Text("\(percent)%")
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-            }
-            if let volts = channel.volts, let amps = channel.amps, channel.cells > 0 {
-                Text(String(format: "%.3f V at %.2f A, %dS", volts, amps, channel.cells))
-                    .font(.caption.monospacedDigit())
+                Text(channel.socPercent.map { "\($0)%" } ?? "--")
+                    .font(.callout.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-            if let spread = channel.spreadMv, let clock = channel.clock {
-                Text("spread \(spread) mV, \(clock)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.tertiary)
-            }
+            Text("\(volts) at \(amps), \(cells)")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            Text("spread \(spread), \(channel.clock ?? "--")")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.tertiary)
         }
     }
 }
@@ -350,7 +373,7 @@ struct MenuContent: View {
             Image(systemName: "bolt.horizontal.circle.fill")
                 .foregroundStyle(.tint)
             VStack(alignment: .leading, spacing: 0) {
-                Text(agent.state?.name ?? "Chargedeck")
+                Text(SharedStore.title(for: agent.state))
                     .font(.headline)
                 if let device = agent.state?.device {
                     Text("firmware \(device.firmware), \(device.channels) channels")
@@ -388,7 +411,19 @@ struct MenuContent: View {
             }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text("Charger name contains")
+                Text("Call this charger")
+                    .font(.caption)
+                TextField(agent.state?.name ?? "Charger", text: $agent.displayName)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+                Text("Shown in the menu and on the widget. Leave it empty to use the name the charger advertises.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Find a device whose name contains")
                     .font(.caption)
                 TextField("X1", text: $agent.nameFilter)
                     .textFieldStyle(.roundedBorder)

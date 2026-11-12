@@ -110,7 +110,11 @@ struct NothingYet: View {
     }
 }
 
-/// The small widget: one channel, the one that is doing something.
+/// The small widget: one channel, drawn exactly as the medium draws it.
+///
+/// There is only room for one, so it shows whichever is busy, falling back to
+/// the first. It uses the same panel as the medium widget so the two sizes
+/// never drift apart.
 struct SmallView: View {
     let state: ChargerState?
 
@@ -119,171 +123,153 @@ struct SmallView: View {
             return AnyView(
                 NothingYet(
                     message: "No reading",
-                    detail: "Open Chargedeck and start the agent."
+                    detail: "Open Chargedeck from the menu bar."
                 )
             )
         }
         let stale = state.isStale()
-        let tint = StatusInk.color(for: channel.activity)
 
         return AnyView(
             VStack(alignment: .leading, spacing: 6) {
+                ChannelPanel(channel: channel)
+                Spacer(minLength: 0)
                 HStack(spacing: 4) {
-                    Text("Channel \(channel.label)")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    Spacer(minLength: 0)
                     if stale {
                         Image(systemName: "clock.badge.exclamationmark")
-                            .font(.system(size: 10))
+                            .font(.system(size: 9))
                             .foregroundStyle(.orange)
+                        Text("stale")
+                    } else if let volts = state.input?.voltageMv {
+                        Text(String(format: "in %.1f V", Double(volts) / 1000))
                     }
+                    Spacer(minLength: 0)
                 }
-
-                HStack(alignment: .center, spacing: 10) {
-                    ChargeRing(
-                        fraction: channel.fraction,
-                        percent: channel.socPercent,
-                        tint: tint
-                    )
-                    VStack(alignment: .leading, spacing: 3) {
-                        StatusPill(activity: channel.activity)
-                        if let volts = channel.volts {
-                            Text(String(format: "%.2f V", volts))
-                                .font(.system(size: 13, weight: .medium, design: .rounded))
-                        }
-                        if let amps = channel.amps {
-                            Text(String(format: "%.2f A", amps))
-                                .font(.system(size: 13, weight: .medium, design: .rounded))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-
-                Spacer(minLength: 0)
-
-                HStack(spacing: 8) {
-                    if channel.cells > 0 {
-                        Text("\(channel.cells)S")
-                    }
-                    if let spread = channel.spreadMv {
-                        Text("\(spread) mV")
-                    }
-                    if let clock = channel.clock {
-                        Text(clock)
-                    }
-                }
-                .font(.system(size: 10, weight: .medium, design: .rounded))
-                .foregroundStyle(.secondary)
+                .font(.system(size: 9, weight: .medium, design: .rounded))
+                .foregroundStyle(.tertiary)
             }
             .opacity(stale ? 0.55 : 1)
         )
     }
 }
 
-/// The medium widget: both channels, the cells, and the supply.
+/// One channel, drawn the same way whichever channel it is.
+///
+/// Both halves of a dual charger get this, identically. An earlier version
+/// gave the busy channel a ring and a stat grid and the other one a single
+/// line, which made the two sides impossible to compare at a glance and meant
+/// the layout jumped around as whichever channel was busy changed.
+struct ChannelPanel: View {
+    let channel: ChargerState.Channel
+
+    private var tint: Color { StatusInk.color(for: channel.activity) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 4) {
+                Text("ch \(channel.label)")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 0)
+                StatusPill(activity: channel.activity)
+            }
+
+            HStack(alignment: .center, spacing: 8) {
+                ChargeRing(
+                    fraction: channel.fraction,
+                    percent: channel.socPercent,
+                    tint: tint,
+                    diameter: 46
+                )
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(channel.volts.map { String(format: "%.2f V", $0) } ?? "--")
+                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    Text(channel.amps.map { String(format: "%.2f A", $0) } ?? "--")
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
+                        .foregroundStyle(.secondary)
+                    Text(channel.powerW.map { "\($0) W" } ?? "--")
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer(minLength: 0)
+            }
+
+            // Always the same three slots, in the same order, whether or not
+            // the channel has anything to put in them. A row that appears and
+            // disappears moves everything under it.
+            HStack(spacing: 0) {
+                MicroStat(label: "CELLS", value: channel.cells > 0 ? "\(channel.cells)S" : "--")
+                MicroStat(label: "SPREAD", value: channel.spreadMv.map { "\($0)mV" } ?? "--")
+                MicroStat(label: "TIME", value: channel.clock ?? "--")
+            }
+        }
+    }
+}
+
+/// A tiny label over a value, sized for half a medium widget.
+struct MicroStat: View {
+    let label: String
+    let value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(label)
+                .font(.system(size: 8, weight: .medium))
+                .foregroundStyle(.tertiary)
+            Text(value)
+                .font(.system(size: 11, weight: .medium, design: .rounded))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// The medium widget: both channels, side by side and identical.
 struct MediumView: View {
     let state: ChargerState?
 
     var body: some View {
-        guard let state, let channel = state.headline else {
+        guard let state, !state.channels.isEmpty else {
             return AnyView(
                 NothingYet(
                     message: "No reading from the charger",
-                    detail: "Open Chargedeck and start the agent, then this fills in."
+                    detail: "Open Chargedeck from the menu bar and start the agent."
                 )
             )
         }
         let stale = state.isStale()
-        let tint = StatusInk.color(for: channel.activity)
 
         return AnyView(
-            VStack(alignment: .leading, spacing: 7) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 5) {
-                    Text(state.name ?? "Charger")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.primary)
+                    Text(SharedStore.title(for: state))
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                     Spacer(minLength: 0)
                     if stale {
                         Label("stale", systemImage: "clock.badge.exclamationmark")
                             .font(.system(size: 9, weight: .medium))
                             .foregroundStyle(.orange)
-                    } else if let input = state.input, let volts = input.voltageMv {
+                    } else if let volts = state.input?.voltageMv {
                         Text(String(format: "in %.1f V", Double(volts) / 1000))
                             .font(.system(size: 10, weight: .medium, design: .rounded))
                             .foregroundStyle(.tertiary)
                     }
                 }
 
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(spacing: 4) {
-                        ChargeRing(
-                            fraction: channel.fraction,
-                            percent: channel.socPercent,
-                            tint: tint,
-                            diameter: 58
-                        )
-                        Text("ch \(channel.label)")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        StatusPill(activity: channel.activity)
-                    }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 14) {
-                            Stat(
-                                label: "PACK",
-                                value: channel.volts.map { String(format: "%.2f V", $0) } ?? "--"
-                            )
-                            Stat(
-                                label: "CURRENT",
-                                value: channel.amps.map { String(format: "%.2f A", $0) } ?? "--"
-                            )
-                            Stat(
-                                label: "POWER",
-                                value: channel.powerW.map { "\($0) W" } ?? "--"
-                            )
-                        }
-                        HStack(spacing: 14) {
-                            Stat(
-                                label: "CELLS",
-                                value: channel.cells > 0 ? "\(channel.cells)S" : "--"
-                            )
-                            Stat(
-                                label: "SPREAD",
-                                value: channel.spreadMv.map { "\($0) mV" } ?? "--"
-                            )
-                            Stat(label: "TIME", value: channel.clock ?? "--")
+                HStack(alignment: .top, spacing: 10) {
+                    ForEach(state.channels) { channel in
+                        ChannelPanel(channel: channel)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if channel.id != state.channels.last?.id {
+                            Divider()
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
 
                 Spacer(minLength: 0)
-
-                // The other channels, one line each, so a second pack on
-                // charge is never invisible just because it is not the
-                // headline.
-                ForEach(state.channels.filter { $0.index != channel.index }) { other in
-                    HStack(spacing: 6) {
-                        Text("ch \(other.label)")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                        StatusPill(activity: other.activity)
-                        if let volts = other.volts, volts > 0 {
-                            Text(String(format: "%.2f V", volts))
-                                .font(.system(size: 10, design: .rounded))
-                                .foregroundStyle(.secondary)
-                        }
-                        if let percent = other.socPercent {
-                            Text("\(percent)%")
-                                .font(.system(size: 10, design: .rounded))
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                }
             }
             .opacity(stale ? 0.55 : 1)
         )

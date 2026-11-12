@@ -158,6 +158,38 @@ enum SharedStore {
         containerURL?.appendingPathComponent("state.json")
     }
 
+    /// Settings both sides need, which is why they live in the group rather
+    /// than in the app's own defaults. A widget extension cannot see those.
+    static var defaults: UserDefaults? {
+        UserDefaults(suiteName: groupID)
+    }
+
+    /// What the owner calls this charger.
+    ///
+    /// Separate from the advertised Bluetooth name on purpose. The charger
+    /// calls itself `X1 Ultra Ae263`, which is a model number and a fragment
+    /// of a MAC address, and is not what anybody calls the thing on their
+    /// bench.
+    static var displayName: String? {
+        get {
+            let stored = defaults?.string(forKey: "displayName")?
+                .trimmingCharacters(in: .whitespaces)
+            return (stored?.isEmpty == false) ? stored : nil
+        }
+        set {
+            let trimmed = newValue?.trimmingCharacters(in: .whitespaces) ?? ""
+            defaults?.set(trimmed, forKey: "displayName")
+        }
+    }
+
+    /// What to put at the top of the widget and the menu.
+    ///
+    /// The owner's name first, then whatever the charger calls itself, then a
+    /// generic word. Never empty.
+    static func title(for state: ChargerState?) -> String {
+        displayName ?? state?.name ?? "Charger"
+    }
+
     /// Read the last reading, if there is one.
     static func load() -> ChargerState? {
         guard let stateURL, let data = try? Data(contentsOf: stateURL) else { return nil }
