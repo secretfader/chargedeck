@@ -27,7 +27,6 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.secretfader.chargedeck
         INFOPLIST_KEY_NSHumanReadableCopyright: ""
-        INFOPLIST_KEY_LSUIElement: NO
         # Deliberately not sandboxed. The app's job is to run the chargedeck
         # agent as a child process so that Bluetooth permission is attributed
         # to this app, which has a window to explain itself in. A sandboxed
@@ -44,6 +43,10 @@ targets:
       properties:
         CFBundleDisplayName: Chargedeck
         NSBluetoothAlwaysUsageDescription: Chargedeck reads your charger's status over Bluetooth.
+        # A menu bar utility has no business in the Dock or the app switcher.
+        # This has to be a real Info.plist key: the INFOPLIST_KEY_ build
+        # setting is ignored for a target that supplies its own plist.
+        LSUIElement: true
     dependencies:
       - target: ChargedeckWidget
         embed: true

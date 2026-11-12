@@ -87,8 +87,9 @@ A widget can't hold a Bluetooth link, so the work splits three ways: the Rust
 app runs the agent and nudges the widget when that JSON changes, and the widget
 extension does nothing but draw it. They meet in an App Group container.
 
-The agent disconnects between readings on purpose, so your phone app can still
-reach the charger in the gaps.
+Chargedeck itself lives in the menu bar, no Dock icon and no window: click the
+bolt for the current state and for every setting. The agent disconnects between
+readings on purpose, so your phone app can still reach the charger in the gaps.
 
 ## How It's Put Together
 

@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import SwiftUI
 import WidgetKit
 
@@ -8,25 +9,53 @@ import WidgetKit
 /// a Bluetooth link, and a launchd job has no way to ask for Bluetooth
 /// permission: the prompt has to come from something with a window. So the
 /// agent runs as a child of this app, Bluetooth access is attributed here,
-/// and the answer lands in the shared container where the widget can read it.
+/// and the answer lands in the shared container where the widget reads it.
 @MainActor
 final class AgentController: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var lastLine = ""
+    @Published var state: ChargerState?
+
+    /// Where the agent binary is. Bundled by default.
     @Published var binaryPath: String {
         didSet { UserDefaults.standard.set(binaryPath, forKey: "binaryPath") }
     }
-    @Published var state: ChargerState?
+
+    /// Seconds between readings. Changing it restarts the agent.
+    @Published var interval: Int {
+        didSet {
+            UserDefaults.standard.set(interval, forKey: "interval")
+            restartIfRunning()
+        }
+    }
+
+    /// Only consider chargers whose advertised name contains this.
+    @Published var nameFilter: String {
+        didSet {
+            UserDefaults.standard.set(nameFilter, forKey: "nameFilter")
+            restartIfRunning()
+        }
+    }
+
+    /// Start the agent as soon as the app launches.
+    @Published var autoStart: Bool {
+        didSet { UserDefaults.standard.set(autoStart, forKey: "autoStart") }
+    }
 
     private var process: Process?
     private var watcher: DispatchSourceFileSystemObject?
 
     init() {
-        binaryPath = UserDefaults.standard.string(forKey: "binaryPath")
+        let defaults = UserDefaults.standard
+        binaryPath = defaults.string(forKey: "binaryPath")
             ?? AgentController.findBinary()
             ?? ""
+        interval = defaults.object(forKey: "interval") as? Int ?? 60
+        nameFilter = defaults.string(forKey: "nameFilter") ?? "X1"
+        autoStart = defaults.object(forKey: "autoStart") as? Bool ?? true
         state = SharedStore.load()
         watch()
+        if autoStart { start() }
     }
 
     /// Where the agent writes, which is the one path both sides agree on.
@@ -34,9 +63,27 @@ final class AgentController: ObservableObject {
         SharedStore.stateURL?.path ?? "(no app group container)"
     }
 
+    /// Whether the app is set to open at login.
+    var opensAtLogin: Bool {
+        SMAppService.mainApp.status == .enabled
+    }
+
+    func setOpensAtLogin(_ wanted: Bool) {
+        do {
+            if wanted {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            objectWillChange.send()
+        } catch {
+            lastLine = "could not change the login item: \(error.localizedDescription)"
+        }
+    }
+
     /// Look for the agent in the usual places.
     ///
-    /// The bundled copy first, so a built app is self contained, then the
+    /// The bundled copy first, so an installed app is self contained, then the
     /// places a developer build leaves one.
     static func findBinary() -> String? {
         if let bundled = Bundle.main.url(forResource: "chargedeck", withExtension: nil)?.path {
@@ -53,8 +100,8 @@ final class AgentController: ObservableObject {
 
     func start() {
         guard !running, !binaryPath.isEmpty, let stateURL = SharedStore.stateURL else { return }
-        // Make sure the container exists before the agent tries to write into
-        // it. It is created lazily, and the agent is not entitled to it.
+        // Make sure the container exists before the agent writes into it. It
+        // is created lazily, and the agent is not entitled to it.
         try? FileManager.default.createDirectory(
             at: stateURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -62,7 +109,11 @@ final class AgentController: ObservableObject {
 
         let task = Process()
         task.executableURL = URL(fileURLWithPath: binaryPath)
-        task.arguments = ["agent", "--out", stateURL.path, "--every", "60", "--name", "X1"]
+        var arguments = ["agent", "--out", stateURL.path, "--every", String(interval)]
+        if !nameFilter.isEmpty {
+            arguments.append(contentsOf: ["--name", nameFilter])
+        }
+        task.arguments = arguments
 
         let pipe = Pipe()
         task.standardOutput = pipe
@@ -93,7 +144,24 @@ final class AgentController: ObservableObject {
         running = false
     }
 
+    func toggle() {
+        running ? stop() : start()
+    }
+
+    /// Apply a settings change without the user having to think about it.
+    private func restartIfRunning() {
+        guard running else { return }
+        stop()
+        // The old process needs a moment to let go of the radio, or the new
+        // one starts a scan while the previous connection is still tearing
+        // down and simply fails to find the charger.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.start()
+        }
+    }
+
     func chooseBinary() {
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
@@ -101,7 +169,13 @@ final class AgentController: ObservableObject {
         panel.message = "Choose the chargedeck binary"
         if panel.runModal() == .OK, let url = panel.url {
             binaryPath = url.path
+            restartIfRunning()
         }
+    }
+
+    func revealStateFile() {
+        guard let stateURL = SharedStore.stateURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([stateURL])
     }
 
     /// Watch the shared file and push the widget forward when it changes.
@@ -127,111 +201,241 @@ final class AgentController: ObservableObject {
             queue: .main
         )
         source.setEventHandler { [weak self] in
+            let events = source.data
             Task { @MainActor in
-                self?.state = SharedStore.load()
+                guard let self else { return }
+                self.state = SharedStore.load()
                 WidgetCenter.shared.reloadTimelines(ofKind: "ChargedeckWidget")
+                // The agent replaces the file rather than writing in place, so
+                // the descriptor goes stale on every update. Watch the new
+                // file, or this fires once and then never again.
+                if events.contains(.rename) || events.contains(.delete) {
+                    self.watcher?.cancel()
+                    self.watcher = nil
+                    self.watch()
+                }
             }
-            // The agent replaces the file rather than writing in place, so the
-            // descriptor we are watching goes stale on every update. Rearm by
-            // watching the new file.
-            if let self { Task { @MainActor in self.rearm(source: source, descriptor: descriptor) } }
         }
         source.setCancelHandler { close(descriptor) }
         source.resume()
         watcher = source
     }
+}
 
-    private func rearm(source: DispatchSourceFileSystemObject, descriptor: Int32) {
-        guard source.data.contains(.rename) || source.data.contains(.delete) else { return }
-        watcher?.cancel()
-        watcher = nil
-        watch()
+/// What the menu bar itself shows.
+///
+/// A charger is usually doing nothing, and a menu bar item that shouts during
+/// the ninety nine percent of the day when nothing is happening is one the
+/// owner turns off. So this is a bare icon when idle, and grows a percentage
+/// only while something is actually charging.
+struct MenuBarLabel: View {
+    let state: ChargerState?
+    let running: Bool
+
+    private var channel: ChargerState.Channel? {
+        state?.busyChannels.first
+    }
+
+    private var symbol: String {
+        guard running else { return "bolt.slash" }
+        guard let state, !state.isStale() else { return "bolt.badge.clock" }
+        guard let channel else { return "bolt" }
+        return StatusInk.symbol(for: channel.activity)
+    }
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: symbol)
+            if let channel, let percent = channel.socPercent {
+                Text("\(percent)%")
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+            }
+        }
     }
 }
 
-struct ContentView: View {
-    @EnvironmentObject private var agent: AgentController
+/// One channel, summarised for the dropdown.
+struct ChannelRow: View {
+    let channel: ChargerState.Channel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Chargedeck")
-                    .font(.title2.weight(.semibold))
-                Spacer()
-                Circle()
-                    .fill(agent.running ? Color.green : Color.secondary)
-                    .frame(width: 8, height: 8)
-                Text(agent.running ? "agent running" : "agent stopped")
-                    .font(.callout)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+                Text("Channel \(channel.label)")
+                    .font(.callout.weight(.semibold))
+                StatusPill(activity: channel.activity)
+                Spacer(minLength: 0)
+                if let percent = channel.socPercent {
+                    Text("\(percent)%")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let volts = channel.volts, let amps = channel.amps, channel.cells > 0 {
+                Text(String(format: "%.3f V at %.2f A, %dS", volts, amps, channel.cells))
+                    .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
-
-            Text("The agent reads the charger every minute and leaves the answer where the widget can find it. Add the widget from the desktop widget gallery, under Chargedeck.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            GroupBox {
-                VStack(alignment: .leading, spacing: 6) {
-                    LabeledContent("Agent") {
-                        Text(agent.binaryPath.isEmpty ? "not found" : agent.binaryPath)
-                            .font(.caption.monospaced())
-                            .lineLimit(1)
-                            .truncationMode(.head)
-                    }
-                    LabeledContent("Writes to") {
-                        Text(agent.statePath)
-                            .font(.caption.monospaced())
-                            .lineLimit(1)
-                            .truncationMode(.head)
-                    }
-                    if !agent.lastLine.isEmpty {
-                        LabeledContent("Last message") {
-                            Text(agent.lastLine)
-                                .font(.caption)
-                                .lineLimit(2)
-                        }
-                    }
-                }
-            }
-
-            if let state = agent.state, let channel = state.headline {
-                GroupBox("Last reading") {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("ch \(channel.label)  \(channel.activity)")
-                            .font(.callout.weight(.medium))
-                        if let volts = channel.volts, let amps = channel.amps {
-                            Text(String(format: "%.3f V at %.2f A", volts, amps))
-                                .font(.callout.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        if !channel.cellsMv.isEmpty {
-                            Text(channel.cellsMv.map { String(format: "%.3f", Double($0) / 1000) }
-                                .joined(separator: "  "))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Text("updated \(state.updated)")
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-            }
-
-            HStack {
-                Button(agent.running ? "Stop agent" : "Start agent") {
-                    agent.running ? agent.stop() : agent.start()
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(agent.binaryPath.isEmpty)
-
-                Button("Choose agent...") { agent.chooseBinary() }
-                Spacer()
+            if let spread = channel.spreadMv, let clock = channel.clock {
+                Text("spread \(spread) mV, \(clock)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.tertiary)
             }
         }
-        .padding(18)
-        .frame(width: 460)
+    }
+}
+
+/// The dropdown: what the charger is doing, then the settings.
+struct MenuContent: View {
+    @EnvironmentObject private var agent: AgentController
+    @State private var showingSettings = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            header
+
+            Divider()
+
+            if let state = agent.state, !state.channels.isEmpty, state.ok {
+                ForEach(state.channels) { channel in
+                    ChannelRow(channel: channel)
+                }
+                if let input = state.input, let volts = input.voltageMv {
+                    Text(String(format: "Supply %.2f V", Double(volts) / 1000))
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+                if state.isStale() {
+                    Label("This reading is over three minutes old.", systemImage: "clock.badge.exclamationmark")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+            } else {
+                Text(agent.state?.error ?? "No reading yet.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Divider()
+
+            Toggle(isOn: Binding(get: { agent.running }, set: { _ in agent.toggle() })) {
+                Text(agent.running ? "Agent running" : "Agent stopped")
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+
+            DisclosureGroup("Settings", isExpanded: $showingSettings) {
+                settings
+            }
+            .font(.callout)
+
+            Divider()
+
+            HStack {
+                Button("Quit") { NSApplication.shared.terminate(nil) }
+                    .controlSize(.small)
+                Spacer()
+                Text("Add the widget from the desktop")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(14)
+        .frame(width: 320)
+    }
+
+    private var header: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "bolt.horizontal.circle.fill")
+                .foregroundStyle(.tint)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(agent.state?.name ?? "Chargedeck")
+                    .font(.headline)
+                if let device = agent.state?.device {
+                    Text("firmware \(device.firmware), \(device.channels) channels")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var settings: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("Read every")
+                    Spacer()
+                    Text("\(agent.interval)s")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                .font(.caption)
+                Slider(
+                    value: Binding(
+                        get: { Double(agent.interval) },
+                        set: { agent.interval = Int($0) }
+                    ),
+                    in: 10...300,
+                    step: 10
+                )
+                Text("The charger takes one connection at a time, so your phone app can only reach it between readings.")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Charger name contains")
+                    .font(.caption)
+                TextField("X1", text: $agent.nameFilter)
+                    .textFieldStyle(.roundedBorder)
+                    .controlSize(.small)
+            }
+
+            Toggle("Start reading when the app opens", isOn: $agent.autoStart)
+                .font(.caption)
+                .controlSize(.small)
+
+            Toggle(
+                "Open Chargedeck at login",
+                isOn: Binding(
+                    get: { agent.opensAtLogin },
+                    set: { agent.setOpensAtLogin($0) }
+                )
+            )
+            .font(.caption)
+            .controlSize(.small)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Agent")
+                    .font(.caption)
+                HStack {
+                    Text(agent.binaryPath.isEmpty ? "not found" : agent.binaryPath)
+                        .font(.caption2.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 6)
+                    Button("Choose...") { agent.chooseBinary() }
+                        .controlSize(.mini)
+                }
+            }
+
+            Button("Show the state file") { agent.revealStateFile() }
+                .controlSize(.mini)
+
+            if !agent.lastLine.isEmpty {
+                Text(agent.lastLine)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.top, 6)
     }
 }
 
@@ -240,9 +444,11 @@ struct ChargedeckApp: App {
     @StateObject private var agent = AgentController()
 
     var body: some Scene {
-        Window("Chargedeck", id: "main") {
-            ContentView().environmentObject(agent)
+        MenuBarExtra {
+            MenuContent().environmentObject(agent)
+        } label: {
+            MenuBarLabel(state: agent.state, running: agent.running)
         }
-        .windowResizability(.contentSize)
+        .menuBarExtraStyle(.window)
     }
 }

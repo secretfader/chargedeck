@@ -13,8 +13,37 @@ cp -R build/Build/Products/Debug/Chargedeck.app /Applications/
 open /Applications/Chargedeck.app
 ```
 
-Then click **Start agent**, and add the widget from the desktop: right click the
-desktop, choose Edit Widgets, and look for **Chargedeck**.
+Chargedeck lives in the menu bar, with no Dock icon and no window. Click the
+bolt to see what the charger is doing and to change any setting.
+
+To put the widget on the desktop: right click the desktop, choose **Edit
+Widgets**, find **Chargedeck** in the list, and drag the small or medium size
+where you want it. That part is a couple of clicks only you can do, since
+nothing can place a widget on your desktop on your behalf.
+
+## The Menu Bar
+
+The icon stays a bare bolt while nothing is happening, and grows a percentage
+only while something is actually charging. A menu bar item that shouts during
+the ninety nine percent of the day when the charger is idle is one you end up
+turning off.
+
+The dropdown shows both channels, the supply voltage, and a switch for the
+agent. Settings live under the disclosure triangle:
+
+| Setting | What it does |
+| --- | --- |
+| Read every | 10 to 300 seconds between readings. Changing it restarts the agent. |
+| Charger name contains | Which device to look for. `X1` by default. |
+| Start reading when the app opens | On by default. |
+| Open Chargedeck at login | Registers the app as a login item. |
+| Agent | Which binary to run. The bundled one by default. |
+| Show the state file | Reveals the shared JSON in the Finder. |
+
+Changing the interval or the name restarts the agent for you, after a second's
+pause. The pause is deliberate: the old process needs a moment to let go of the
+radio, or the new one starts scanning while the previous connection is still
+tearing down and just fails to find anything.
 
 ## Why There Are Three Pieces
 

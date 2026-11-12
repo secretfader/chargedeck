@@ -34,35 +34,6 @@ struct ChargerProvider: TimelineProvider {
     }
 }
 
-/// Status colour, reserved for state and never used as decoration.
-///
-/// Always drawn alongside the status word rather than instead of it. Colour
-/// alone is not a label, and a charger that says "fault" in grey text is still
-/// legible to somebody who cannot see the red.
-enum StatusInk {
-    static func color(for activity: String) -> Color {
-        switch activity {
-        case "charging": return .green
-        case "discharging": return .orange
-        case "balancing", "storage": return .blue
-        case "done": return .teal
-        case "fault": return .red
-        default: return .secondary
-        }
-    }
-
-    static func symbol(for activity: String) -> String {
-        switch activity {
-        case "charging": return "bolt.fill"
-        case "discharging": return "arrow.down.circle.fill"
-        case "balancing", "storage": return "scalemass.fill"
-        case "done": return "checkmark.circle.fill"
-        case "fault": return "exclamationmark.triangle.fill"
-        default: return "pause.circle.fill"
-        }
-    }
-}
-
 /// The state of charge ring.
 ///
 /// One hue for magnitude, on a recessive track. The number sits inside it
@@ -114,21 +85,6 @@ struct Stat: View {
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
         }
-    }
-}
-
-/// The status word with its colour and its icon together.
-struct StatusPill: View {
-    let activity: String
-
-    var body: some View {
-        HStack(spacing: 3) {
-            Image(systemName: StatusInk.symbol(for: activity))
-                .font(.system(size: 9, weight: .semibold))
-            Text(activity)
-                .font(.system(size: 10, weight: .semibold))
-        }
-        .foregroundStyle(StatusInk.color(for: activity))
     }
 }
 
