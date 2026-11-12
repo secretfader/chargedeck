@@ -1,0 +1,3 @@
+# chargedeck capture v1
+# device: X1 Ultra Ae263
+# recorded: 2026-11-12T05:35:09Z

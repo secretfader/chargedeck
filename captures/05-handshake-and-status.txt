@@ -1,0 +1,14 @@
+# chargedeck capture v1
+# device: X1 Ultra Ae263
+# recorded: 2026-11-12T15:40:00Z
+# note: idle, no pack on either channel, DC supply at about 27.4 V
+# note: password 0x40 GREPOW, then 0x42 system info, then 0x43 per channel
+# note: every write went out WITHOUT a response, as the vendor app does
+    0.000 -> FFF2 A5 11 20 07 40 47 52 45 50 4F 57 4C 02
+    0.298 <- FFF1 8B A5 20 11 02 40 01 74 00
+    0.600 -> FFF2 A5 11 20 01 42 74 00
+    0.729 <- FFF1 A5 20 11 13 42 02 00 03 03 00 01 00 04 02 06 A6 75 30 03 80 3E B8 0B 6A 03
+    1.200 -> FFF2 A5 11 20 02 43 01 77 00
+    1.330 <- FFF1 A5 20 11 43 43 01 00 21 6B 00 00 1D FF FF FF FF 00 01 02 00 00 00 00 00 6D 10 D0 07 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 FF FF FF FF FF FF FF FF FF FF FF FF A8 12
+    1.800 -> FFF2 A5 11 20 02 43 02 78 00
+    1.930 <- FFF1 A5 20 11 43 43 00 00 21 6B 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 43 01
