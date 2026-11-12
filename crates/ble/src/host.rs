@@ -153,23 +153,25 @@ pub struct Survey {
     pub everything: Vec<Sighting>,
 }
 
-/// Names that have turned up on hobby chargers and their Bluetooth modules.
+/// Names a charger of this family advertises, best first.
 ///
-/// A guess, and the reason `scan` prints everything as well. The Ovonic's
-/// advertised name is unknown until the first scan of a real one, and a module
-/// that advertises as `BT05` or similar is common enough on this class of
-/// hardware that leaving the generic names out would hide the answer.
-const LIKELY: &[&str] = &[
-    "ovonic", "x1", "charger", "chg", "hota", "isdt", "toolkit", "gens", "ace", "bt05", "jdy",
-    "hc-08", "at-09",
-];
+/// Ordered, and the order matters: the device that matches earliest wins, so
+/// an `X1 Ultra` beats something that merely has `charger` in its name. The
+/// generic Bluetooth module names that were in this list during discovery are
+/// gone. They earned their place when the charger's advertised name was
+/// unknown and anything might have been it, and they are a liability now that
+/// it is known, because `BT05` is a name any nameless module might wear.
+const LIKELY: &[&str] = &["x1 ultra", "x2 pro", "ovonic", "x1", "x2", "charger"];
+
+/// How well a name matches, lower being better, or nothing for no match.
+fn match_rank(name: Option<&str>) -> Option<usize> {
+    let name = name?.to_ascii_lowercase();
+    LIKELY.iter().position(|needle| name.contains(needle))
+}
 
 /// Whether an advertised name is worth a second look.
 fn looks_like_a_charger(name: Option<&str>) -> bool {
-    name.is_some_and(|name| {
-        let lowered = name.to_ascii_lowercase();
-        LIKELY.iter().any(|needle| lowered.contains(needle))
-    })
+    match_rank(name).is_some()
 }
 
 /// A charger reached over the host's own Bluetooth adapter.
@@ -335,10 +337,19 @@ impl HostLink {
         })
     }
 
-    /// The first scan result that matches the target, and how many were seen.
+    /// The best scan result matching the target, and how many were seen.
+    ///
+    /// The best rather than the first. Scan results come back in whatever
+    /// order the stack felt like, so taking the first match means that with
+    /// two chargers in the room, or one charger and something else with a
+    /// matching name, which one you get changes between runs. Ranking by how
+    /// well the name matches and then by signal strength makes it the charger
+    /// on the desk, every time.
     async fn candidate(&mut self) -> Result<(Option<Peripheral>, usize), Error> {
         let peripherals = self.adapter.peripherals().await?;
         let total = peripherals.len();
+        let mut best: Option<(usize, i16, Peripheral, String)> = None;
+
         for peripheral in peripherals {
             let Some(properties) = peripheral.properties().await? else {
                 continue;
@@ -349,27 +360,61 @@ impl HostLink {
                 .or(properties.advertisement_name.as_deref());
             let id = format!("{:?}", peripheral.id());
 
-            let matches = match &self.target {
-                Target::Guess => looks_like_a_charger(name),
-                Target::Name(wanted) => name.is_some_and(|name| {
-                    name.to_ascii_lowercase()
-                        .contains(&wanted.to_ascii_lowercase())
-                }),
+            let rank = match &self.target {
+                Target::Guess => match match_rank(name) {
+                    Some(rank) => rank,
+                    None => continue,
+                },
+                Target::Name(wanted) => {
+                    let matches = name.is_some_and(|name| {
+                        name.to_ascii_lowercase()
+                            .contains(&wanted.to_ascii_lowercase())
+                    });
+                    if !matches {
+                        continue;
+                    }
+                    0
+                }
                 // Substring, because the stack's handle is printed inside a
                 // wrapper type and a human pasting it back may not include
                 // the wrapper.
-                Target::Id(wanted) => id.contains(wanted.as_str()),
+                Target::Id(wanted) => {
+                    if !id.contains(wanted.as_str()) {
+                        continue;
+                    }
+                    0
+                }
             };
-            if !matches {
-                continue;
-            }
 
-            if self.trace {
-                println!("  found {} ({id})", name.unwrap_or("unnamed device"),);
+            // Missing signal strength sorts last rather than first, so a
+            // peripheral the stack has cached but not heard from recently
+            // does not beat one that is actually in the room.
+            let rssi = properties.rssi.unwrap_or(i16::MIN);
+            let better = match &best {
+                Some((best_rank, best_rssi, _, _)) => {
+                    rank < *best_rank || (rank == *best_rank && rssi > *best_rssi)
+                }
+                None => true,
+            };
+            if better {
+                best = Some((
+                    rank,
+                    rssi,
+                    peripheral,
+                    name.unwrap_or("unnamed device").to_string(),
+                ));
             }
-            return Ok((Some(peripheral), total));
         }
-        Ok((None, total))
+
+        match best {
+            Some((_, rssi, peripheral, name)) => {
+                if self.trace {
+                    println!("  chose {name} at {rssi} dBm");
+                }
+                Ok((Some(peripheral), total))
+            }
+            None => Ok((None, total)),
+        }
     }
 
     /// The host stack's handle for one of our UUIDs.
@@ -611,11 +656,26 @@ mod tests {
 
     #[test]
     fn charger_names_are_recognised_case_insensitively() {
-        assert!(looks_like_a_charger(Some("Ovonic X1 Ultra")));
+        assert!(looks_like_a_charger(Some("X1 Ultra Ae263")));
         assert!(looks_like_a_charger(Some("OVONIC-X1")));
-        assert!(looks_like_a_charger(Some("BT05")));
         assert!(!looks_like_a_charger(Some("Keychron K2 Pro")));
         assert!(!looks_like_a_charger(None));
+        // The generic Bluetooth module names are deliberately gone. They
+        // earned their place while the charger's own name was unknown and
+        // anything might have been it; they are false positives now.
+        assert!(!looks_like_a_charger(Some("BT05")));
+        assert!(!looks_like_a_charger(Some("JDY-08")));
+    }
+
+    #[test]
+    fn a_better_name_match_outranks_a_vaguer_one() {
+        let precise = match_rank(Some("X1 Ultra Ae263")).unwrap();
+        let vague = match_rank(Some("Some Other Charger")).unwrap();
+        assert!(
+            precise < vague,
+            "X1 Ultra ranked {precise} against {vague} for a generic charger"
+        );
+        assert_eq!(match_rank(Some("Keychron K2 Pro")), None);
     }
 
     #[test]

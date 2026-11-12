@@ -166,7 +166,7 @@ struct ChannelPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 4) {
-                Text("ch \(channel.label)")
+                Text(channel.label)
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(.primary)
                 Spacer(minLength: 0)

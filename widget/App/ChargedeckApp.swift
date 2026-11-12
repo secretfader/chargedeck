@@ -46,14 +46,6 @@ final class AgentController: ObservableObject {
         }
     }
 
-    /// Only consider chargers whose advertised name contains this.
-    @Published var nameFilter: String {
-        didSet {
-            UserDefaults.standard.set(nameFilter, forKey: "nameFilter")
-            restartIfRunning()
-        }
-    }
-
     /// Whether to put an icon in the menu bar.
     ///
     /// Off is a real choice, not a hidden state. On a laptop with a notch the
@@ -78,7 +70,6 @@ final class AgentController: ObservableObject {
             ?? ""
         interval = defaults.object(forKey: "interval") as? Int ?? 60
         displayName = SharedStore.displayName ?? ""
-        nameFilter = defaults.string(forKey: "nameFilter") ?? "X1"
         autoStart = defaults.object(forKey: "autoStart") as? Bool ?? true
         showMenuBarIcon = defaults.object(forKey: "showMenuBarIcon") as? Bool ?? true
         state = SharedStore.load()
@@ -137,11 +128,10 @@ final class AgentController: ObservableObject {
 
         let task = Process()
         task.executableURL = URL(fileURLWithPath: binaryPath)
-        var arguments = ["agent", "--out", stateURL.path, "--every", String(interval)]
-        if !nameFilter.isEmpty {
-            arguments.append(contentsOf: ["--name", nameFilter])
-        }
-        task.arguments = arguments
+        // No name filter. The agent picks the charger out of a scan itself,
+        // ranking by how well a name matches and then by signal strength, so
+        // this is not something the owner should have to know or type.
+        task.arguments = ["agent", "--out", stateURL.path, "--every", String(interval)]
 
         let pipe = Pipe()
         task.standardOutput = pipe
@@ -307,7 +297,7 @@ struct ChannelRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
-                Text("Channel \(channel.label)")
+                Text(channel.label)
                     .font(.callout.weight(.semibold))
                 StatusPill(activity: channel.activity)
                 Spacer(minLength: 0)
@@ -446,14 +436,6 @@ struct MenuContent: View {
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Device name contains")
-                    .font(.caption)
-                TextField("X1", text: $agent.nameFilter)
-                    .textFieldStyle(.roundedBorder)
-                    .controlSize(.small)
             }
 
             Toggle("Start reading when the app opens", isOn: $agent.autoStart)

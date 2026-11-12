@@ -42,7 +42,6 @@ agent. Settings live under the disclosure triangle:
 | --- | --- |
 | Read every | 10 to 300 seconds between readings. Changing it restarts the agent. |
 | Name | What you call it, shown in the menu and on the widget. |
-| Device name contains | How the agent picks your charger out of a Bluetooth scan. `X1` by default, and you should not need to touch it. |
 | Show an icon in the menu bar | Turn the icon off if the bar is full. |
 | Start reading when the app opens | On by default. |
 | Open Chargedeck at login | Registers the app as a login item. |
@@ -109,10 +108,12 @@ Both channels are drawn identically, side by side, through the same component.
 The small size has room for only one, so it shows whichever is busy and falls
 back to channel A, but it draws that channel exactly as the medium size does.
 
-The two name settings do different jobs and it's worth keeping them straight.
-**Name** is yours, and it's what you see. **Device name contains** is how the
-agent picks the charger out of a Bluetooth scan, so it has to match what the
-charger actually advertises, which is something like `X1 Ultra Ae263`.
+**Name** is yours and purely cosmetic. There's nothing to configure about
+finding the charger: the agent scans, ranks whatever it sees by how well the
+name matches and then by signal strength, and takes the best one. Ranking
+rather than taking the first match matters, because scan results arrive in
+whatever order the Bluetooth stack felt like, so with two chargers in the room
+the first match changes between runs and the best one does not.
 
 Nothing is ever drawn as zero when the charger said it didn't know. A channel
 with no pack on it has no percentage, and showing that as 0% would claim a flat
