@@ -1,0 +1,13 @@
+# chargedeck capture v1
+# device: X1 Ultra Ae263
+# recorded: 2026-11-12T17:35:00Z
+# note: idle, no packs, running on its AC supply, input reads 27.4 V
+# note: replies to 0x46 settings, 0x4D and 0x4E, none of which had been seen before
+    0.000 -> FFF2 A5 11 20 07 40 47 52 45 50 4F 57 4C 02
+    0.271 <- FFF1 8B A5 20 11 02 40 01 74 00
+    0.600 -> FFF2 A5 11 20 01 46 78 00
+    0.705 <- FFF1 A5 20 11 17 46 01 01 02 01 47 44 31 30 30 30 20 03 58 1B 20 1C 0A 7F 3F 42 0F 00 CA 03
+    1.200 -> FFF2 A5 11 20 02 4D 00 80 00
+    1.305 <- FFF1 A5 20 11 0C 4D 00 00 FF FF FF FF FF FF FF FF 00 82 08
+    1.800 -> FFF2 A5 11 20 02 4E 00 81 00
+    1.943 <- FFF1 A5 20 11 10 4E 00 FF FF FF FF FF FF FF FF FF FF FF FF FF FF 81 0E

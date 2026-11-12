@@ -31,6 +31,43 @@ inside a payload. What would settle it: a capture containing a cell voltage
 whose low byte is `A5`, which is 0x0EA5 or 3749 millivolts, a perfectly
 ordinary cell voltage.
 
+**X1-19. Does the charger report whether it is running on AC or on DC?**
+Asked for, and not found yet. Everything checked so far says no field in the
+status frame carries it. `connectionMethod` at offset 17 looked like the
+obvious candidate and is not: it is per channel, it reads 1 idle and 0 while
+charging, and the app only ever passes it back when starting a task, so it
+describes how the battery is connected rather than how the charger is fed. The
+app shows no AC or DC indicator anywhere and its strings contain none.
+
+The `0x46` settings reply, seen for the first time in
+`captures/08-settings-and-unknown-commands.txt`, has unexplained bytes and is
+the best remaining candidate because it is charger wide rather than per
+channel:
+
+```
+A5 20 11 17 46 01 01 02 01 47 44 31 30 30 30 20 03 58 1B 20 1C 0A 7F 3F 42 0F 00 CA 03
+                           \___ ASCII "GD1000 " ___/ \____ unexplained ____/
+```
+
+What would settle it: one `0x46` reply and one `0x43` status frame taken on
+the AC supply, and the same two taken with the charger fed from a battery
+through the XT60, then diffed. A byte that changes between the two and nothing
+else is the answer. Both captures take a minute and the diff is mechanical.
+
+Worth knowing either way: input voltage is a usable proxy but not a reliable
+one. On AC it is a regulated rail that sat at 27.41 to 27.46 V across hours,
+varying by about 50 mV. A battery through the XT60 reads its own voltage,
+which sags under load and falls as it drains. A 7S pack near 27 V would
+nonetheless be indistinguishable from the AC rail on voltage alone, which is
+why this wants a real flag rather than a guess.
+
+**X1-20. What are the rest of the `0x46`, `0x4D` and `0x4E` replies?**
+All three were read for the first time on 2026-11-12 and only partly
+understood. `0x46` carries the ASCII string `GD1000`, which looks like an
+internal model name. `0x4D` and `0x4E` are per channel and came back as all
+`FF`, which on this charger means no reading, so they need a pack connected
+before they say anything.
+
 ## Settled
 
 **X1-9. Is there an authentication step?** No. The app adds the charger with no
