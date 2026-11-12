@@ -289,6 +289,9 @@ struct ChargedeckWidgetEntryView: View {
             }
         }
         .containerBackground(.fill.tertiary, for: .widget)
+        // Clicking the widget opens Chargedeck. Without this the widget is a
+        // dead end on a machine whose menu bar is full.
+        .widgetURL(URL(string: "chargedeck://open"))
     }
 }
 

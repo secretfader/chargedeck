@@ -12,6 +12,13 @@ import WidgetKit
 /// and the answer lands in the shared container where the widget reads it.
 @MainActor
 final class AgentController: ObservableObject {
+    /// One instance, reachable from the AppDelegate.
+    ///
+    /// The settings window is opened by the delegate, from a relaunch or a
+    /// click on the widget, and at that moment there is no scene tree to pass
+    /// the controller down through.
+    static let shared = AgentController()
+
     @Published private(set) var running = false
     @Published private(set) var lastLine = ""
     @Published var state: ChargerState?
@@ -47,6 +54,15 @@ final class AgentController: ObservableObject {
         }
     }
 
+    /// Whether to put an icon in the menu bar.
+    ///
+    /// Off is a real choice, not a hidden state. On a laptop with a notch the
+    /// menu bar runs out of room and the icon is simply never drawn, so the
+    /// app cannot depend on it being the way in.
+    @Published var showMenuBarIcon: Bool {
+        didSet { UserDefaults.standard.set(showMenuBarIcon, forKey: "showMenuBarIcon") }
+    }
+
     /// Start the agent as soon as the app launches.
     @Published var autoStart: Bool {
         didSet { UserDefaults.standard.set(autoStart, forKey: "autoStart") }
@@ -64,6 +80,7 @@ final class AgentController: ObservableObject {
         displayName = SharedStore.displayName ?? ""
         nameFilter = defaults.string(forKey: "nameFilter") ?? "X1"
         autoStart = defaults.object(forKey: "autoStart") as? Bool ?? true
+        showMenuBarIcon = defaults.object(forKey: "showMenuBarIcon") as? Bool ?? true
         state = SharedStore.load()
         watch()
         if autoStart { start() }
@@ -310,7 +327,9 @@ struct ChannelRow: View {
 
 /// The dropdown: what the charger is doing, then the settings.
 struct MenuContent: View {
-    @EnvironmentObject private var agent: AgentController
+    @ObservedObject var agent: AgentController
+    /// In the window there is room, and nothing to collapse for.
+    var alwaysShowSettings = false
     @State private var showingSettings = false
 
     var body: some View {
@@ -348,10 +367,14 @@ struct MenuContent: View {
             .toggleStyle(.switch)
             .controlSize(.small)
 
-            DisclosureGroup("Settings", isExpanded: $showingSettings) {
+            if alwaysShowSettings {
                 settings
+            } else {
+                DisclosureGroup("Settings", isExpanded: $showingSettings) {
+                    settings
+                }
+                .font(.callout)
             }
-            .font(.callout)
 
             Divider()
 
@@ -359,9 +382,12 @@ struct MenuContent: View {
                 Button("Quit") { NSApplication.shared.terminate(nil) }
                     .controlSize(.small)
                 Spacer()
-                Text("Add the widget from the desktop")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                if !alwaysShowSettings {
+                    Button("Open window") {
+                        (NSApp.delegate as? AppDelegate)?.showSettings()
+                    }
+                    .controlSize(.small)
+                }
             }
         }
         .padding(14)
@@ -434,6 +460,14 @@ struct MenuContent: View {
                 .font(.caption)
                 .controlSize(.small)
 
+            Toggle("Show an icon in the menu bar", isOn: $agent.showMenuBarIcon)
+                .font(.caption)
+                .controlSize(.small)
+            Text("With it off, open Chargedeck from Applications or click the widget to get back here.")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .fixedSize(horizontal: false, vertical: true)
+
             Toggle(
                 "Open Chargedeck at login",
                 isOn: Binding(
@@ -476,11 +510,14 @@ struct MenuContent: View {
 
 @main
 struct ChargedeckApp: App {
-    @StateObject private var agent = AgentController()
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @StateObject private var agent = AgentController.shared
 
     var body: some Scene {
-        MenuBarExtra {
-            MenuContent().environmentObject(agent)
+        // Inserted by choice, because on a full menu bar it would not appear
+        // anyway and the owner needs a way to say so and stop looking for it.
+        MenuBarExtra(isInserted: $agent.showMenuBarIcon) {
+            MenuContent(agent: agent)
         } label: {
             MenuBarLabel(state: agent.state, running: agent.running)
         }

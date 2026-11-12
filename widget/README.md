@@ -13,8 +13,15 @@ cp -R build/Build/Products/Debug/Chargedeck.app /Applications/
 open /Applications/Chargedeck.app
 ```
 
-Chargedeck lives in the menu bar, with no Dock icon and no window. Click the
-bolt to see what the charger is doing and to change any setting.
+Chargedeck lives in the menu bar, with no Dock icon. Click the bolt to see what
+the charger is doing and to change any setting.
+
+If the menu bar is full, which it will be on a laptop with a notch, there are
+two other ways in and the icon can be turned off entirely:
+
+- **Click the widget.** It opens `chargedeck://`, which brings up the window.
+- **Open Chargedeck from Applications or Spotlight.** Opening it again when it
+  is already running shows the window rather than doing nothing.
 
 To put the widget on the desktop: right click the desktop, choose **Edit
 Widgets**, find **Chargedeck** in the list, and drag the small or medium size
@@ -35,7 +42,8 @@ agent. Settings live under the disclosure triangle:
 | --- | --- |
 | Read every | 10 to 300 seconds between readings. Changing it restarts the agent. |
 | Name | What you call it, shown in the menu and on the widget. |
-| Device name contains | Which device to look for in a scan. `X1` by default. |
+| Device name contains | How the agent picks your charger out of a Bluetooth scan. `X1` by default, and you should not need to touch it. |
+| Show an icon in the menu bar | Turn the icon off if the bar is full. |
 | Start reading when the app opens | On by default. |
 | Open Chargedeck at login | Registers the app as a login item. |
 | Agent | Which binary to run. The bundled one by default. |

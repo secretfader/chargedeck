@@ -47,6 +47,12 @@ targets:
         # This has to be a real Info.plist key: the INFOPLIST_KEY_ build
         # setting is ignored for a target that supplies its own plist.
         LSUIElement: true
+        # Clicking the widget opens chargedeck://, which brings up the window.
+        # On a laptop with a notch the menu bar has no room for another icon,
+        # so the widget has to be able to lead back to the settings.
+        CFBundleURLTypes:
+          - CFBundleURLName: com.secretfader.chargedeck
+            CFBundleURLSchemes: [chargedeck]
     dependencies:
       - target: ChargedeckWidget
         embed: true
