@@ -142,6 +142,46 @@ extension ChargerState {
     }
 }
 
+/// What to say when there is no reading to draw.
+///
+/// There are two very different reasons for an empty widget and they want
+/// opposite responses. Nothing has ever been written, so the agent needs
+/// starting. Or the agent is running and writing failures, in which case
+/// telling somebody to start it sends them to look at the one thing that is
+/// already working. The agent records why it failed, so say that instead.
+enum Trouble {
+    /// The headline and the detail for a state that cannot be drawn.
+    static func describe(_ state: ChargerState?, short: Bool) -> (String, String) {
+        guard let state else {
+            return (
+                "No reading",
+                short
+                    ? "Start the agent from the menu bar."
+                    : "Open Chargedeck from the menu bar and start the agent."
+            )
+        }
+        if let error = state.error, !error.isEmpty {
+            // The agent is running. It said what went wrong, so pass it on
+            // rather than guessing at advice.
+            return ("Charger not answering", short ? "Is it switched on?" : error)
+        }
+        if state.isStale() {
+            return (
+                "Reading is old",
+                short
+                    ? "Nothing new for a while."
+                    : "Nothing new from the agent for a while. Check it is still running."
+            )
+        }
+        return (
+            "No reading from the charger",
+            short
+                ? "Nothing on either channel."
+                : "The charger answered but reported no channels."
+        )
+    }
+}
+
 extension ChargerState.Channel {
     /// Volts, for display.
     var volts: Double? { packMv.map { Double($0) / 1000 } }

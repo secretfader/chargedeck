@@ -94,8 +94,12 @@ struct Stat: View {
 
 /// What to show when there is nothing to show.
 struct NothingYet: View {
-    let message: String
-    let detail: String
+    let state: ChargerState?
+    /// For the small widget, where there is room for a few words only.
+    let short: Bool
+
+    private var message: String { Trouble.describe(state, short: short).0 }
+    private var detail: String { Trouble.describe(state, short: short).1 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -125,10 +129,7 @@ struct SmallView: View {
     var body: some View {
         guard let state, let channel = state.headline else {
             return AnyView(
-                NothingYet(
-                    message: "No reading",
-                    detail: "Open Chargedeck from the menu bar."
-                )
+                NothingYet(state: state, short: true)
             )
         }
         let stale = state.isStale()
@@ -258,10 +259,7 @@ struct MediumView: View {
     var body: some View {
         guard let state, !state.channels.isEmpty else {
             return AnyView(
-                NothingYet(
-                    message: "No reading from the charger",
-                    detail: "Open Chargedeck from the menu bar and start the agent."
-                )
+                NothingYet(state: state, short: false)
             )
         }
         let stale = state.isStale()
