@@ -512,12 +512,12 @@ struct MenuContent: View {
                     .controlSize(.small)
                 Spacer()
                 Button("Battery health") {
-                    (NSApp.delegate as? AppDelegate)?.showHealth()
+                    Windows.showHealth()
                 }
                 .controlSize(.small)
                 if !alwaysShowSettings {
                     Button("Open window") {
-                        (NSApp.delegate as? AppDelegate)?.showSettings()
+                        Windows.showSettings()
                     }
                     .controlSize(.small)
                 }

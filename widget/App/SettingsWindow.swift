@@ -19,13 +19,84 @@ struct SettingsWindow: View {
     }
 }
 
-/// Owns the window, because SwiftUI's scene tree cannot be driven from a
-/// relaunch or a URL in an app with no Dock icon.
+/// Owns the app's windows.
+///
+/// Deliberately not the app delegate. Reaching one of those from a view means
+/// `NSApp.delegate as? AppDelegate`, and that cast does not work: with
+/// `@NSApplicationDelegateAdaptor` SwiftUI installs a delegate of its own and
+/// forwards the calls on to yours, so `NSApp.delegate` is SwiftUI's object.
+/// The cast fails, optional chaining swallows it, and every button written
+/// that way does nothing at all when clicked, with no error anywhere.
+///
+/// Windows live here instead, reachable by name from anywhere, so a button
+/// and a URL run the same code and neither has to find anything first.
+@MainActor
+enum Windows {
+    private static var settings: NSWindow?
+    private static var health: NSWindow?
+
+    /// Show the settings and status window, making it the first time.
+    static func showSettings() {
+        AgentController.shared.reload()
+        if settings == nil {
+            settings = make(
+                titled: "Chargedeck",
+                view: SettingsWindow(agent: AgentController.shared),
+                resizable: false,
+                size: nil
+            )
+        }
+        present(settings)
+    }
+
+    /// The deeper look at a pack, in a window of its own.
+    ///
+    /// Separate from the settings window rather than another tab in it,
+    /// because it is a different job: the settings window is opened once and
+    /// forgotten, where this is something a person sits and reads, resizes,
+    /// and leaves open beside the bench.
+    static func showHealth() {
+        AgentController.shared.reloadHealth()
+        if health == nil {
+            health = make(
+                titled: "Battery Health",
+                view: HealthWindow(agent: AgentController.shared),
+                resizable: true,
+                size: NSSize(width: 640, height: 640)
+            )
+        }
+        present(health)
+    }
+
+    private static func make<Content: View>(
+        titled title: String,
+        view: Content,
+        resizable: Bool,
+        size: NSSize?
+    ) -> NSWindow {
+        let window = NSWindow(contentViewController: NSHostingController(rootView: view))
+        window.title = title
+        window.styleMask = resizable
+            ? [.titled, .closable, .miniaturizable, .resizable]
+            : [.titled, .closable, .miniaturizable]
+        // Closing a window must not destroy it, or reopening it crashes.
+        window.isReleasedWhenClosed = false
+        if let size { window.setContentSize(size) }
+        window.center()
+        return window
+    }
+
+    private static func present(_ window: NSWindow?) {
+        // An app with no Dock icon is not frontmost by default, so the window
+        // would otherwise open behind whatever the person is looking at.
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+}
+
+/// Launch time wiring, and the URL the widget opens.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var window: NSWindow?
-    private var healthWindow: NSWindow?
-
     /// Take over the `chargedeck://` URL, which SwiftUI otherwise swallows.
     ///
     /// SwiftUI installs its own handler for the open-URL Apple Event and
@@ -55,69 +126,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func handleAppleEventURL(_ event: NSAppleEventDescriptor, reply: NSAppleEventDescriptor) {
         let text = event.paramDescriptor(forKeyword: keyDirectObject)?.stringValue ?? ""
         if text.lowercased().contains("health") {
-            showHealth()
+            Windows.showHealth()
         } else {
-            showSettings()
+            Windows.showSettings()
         }
     }
 
     /// Opening the app again should show the window rather than do nothing.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        showSettings()
+        Windows.showSettings()
         return true
-    }
-
-    /// The widget opens `chargedeck://` when clicked.
-    ///
-    /// `chargedeck://health` goes straight to the battery health window,
-    /// which is the one place in this app worth linking to directly.
-    func application(_ application: NSApplication, open urls: [URL]) {
-        if urls.contains(where: { $0.host()?.lowercased() == "health" }) {
-            showHealth()
-        } else {
-            showSettings()
-        }
-    }
-
-    func showSettings() {
-        if window == nil {
-            let hosting = NSHostingController(
-                rootView: SettingsWindow(agent: AgentController.shared)
-            )
-            let created = NSWindow(contentViewController: hosting)
-            created.title = "Chargedeck"
-            created.styleMask = [.titled, .closable, .miniaturizable]
-            created.isReleasedWhenClosed = false
-            created.center()
-            window = created
-        }
-        // An app with no Dock icon is not frontmost by default, so the window
-        // would open behind whatever the person is looking at.
-        NSApp.activate(ignoringOtherApps: true)
-        window?.makeKeyAndOrderFront(nil)
-    }
-
-    /// The deeper look at a pack, in a window of its own.
-    ///
-    /// Separate from the settings window rather than another tab in it,
-    /// because it is a different job: the settings window is opened once and
-    /// forgotten, where this is something a person sits and reads, resizes,
-    /// and leaves open beside the bench.
-    func showHealth() {
-        AgentController.shared.reloadHealth()
-        if healthWindow == nil {
-            let hosting = NSHostingController(
-                rootView: HealthWindow(agent: AgentController.shared)
-            )
-            let created = NSWindow(contentViewController: hosting)
-            created.title = "Battery Health"
-            created.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-            created.isReleasedWhenClosed = false
-            created.setContentSize(NSSize(width: 640, height: 640))
-            created.center()
-            healthWindow = created
-        }
-        NSApp.activate(ignoringOtherApps: true)
-        healthWindow?.makeKeyAndOrderFront(nil)
     }
 }
