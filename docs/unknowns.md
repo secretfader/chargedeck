@@ -60,28 +60,44 @@ internal model name. `0x4D` and `0x4E` are per channel and came back as all
 `FF`, which on this charger means no reading, so they need a pack connected
 before they say anything.
 
-**X1-21. Why will the app not supervise the agent?**
-A dead agent should be restarted, since the widget otherwise freezes on its
-last reading with nothing saying why. Three mechanisms were tried and none
-fired: `Process.terminationHandler` was never called when the agent was killed
-from outside, a scheduled `Timer` never ticked, and a `DispatchSourceTimer` on
-the main queue never ticked either. The app's own stdout and stderr go nowhere
-when it is launched as a bundle, and a log written to the shared container was
-never created, which says the handler genuinely never ran rather than that the
-logging was broken.
-
-The work is reverted rather than shipped half done: a supervisor that claims
-to watch and does not is worse than none, because it invites trusting it.
-The agent dying is in any case not something seen in practice, only something
-provoked by killing it by hand, and the menu already shows "Agent stopped"
-with a switch when it happens.
-
-What would settle it: find out why nothing on the main queue runs in this app.
-The suspicion is the `MenuBarExtra` only scene with `LSUIElement`, where there
-may be no main run loop of the usual kind at all, in which case supervision
-belongs in a launchd job or in the agent itself rather than in the app.
-
 ## Settled
+
+**X1-21. Why did nothing on the main queue ever run in the app?** Because the
+app was spinning at a hundred per cent of one core and its run loop never got
+a turn. The menu bar item was declared as
+`MenuBarExtra(isInserted: $agent.showMenuBarIcon)`, where that property was an
+`@Published` on the shared controller whose `didSet` wrote to `UserDefaults`.
+`isInserted` is a two way binding and SwiftUI writes to it. Each write
+published a change, which invalidated the scene, which reconfigured the menu
+bar item, which wrote the binding again.
+
+A `sample` of the process showed the loop plainly, running synchronously
+inside `applicationWillFinishLaunching`:
+
+```
+MenuBarExtraController.updateConfiguration
+  ViewGraphRootValueUpdater.invalidateProperties
+    MenuBarExtraHost.requestUpdate(after:)
+      Update.dispatchActions
+        MenuBarExtraController.updateButton
+          -[NSStatusBarButton setImage:]
+```
+
+That one defect accounts for every symptom filed separately against it: the
+`DispatchSource` file watcher never firing, `Timer.scheduledTimer` never
+ticking, `DispatchSourceTimer` never ticking, `Process.terminationHandler`
+never being called, `applicationDidFinishLaunching` never arriving, and
+clicking the widget never opening a window. None of them were broken. The run
+loop simply never ran, so nothing the system schedules could happen, and the
+app burned a core continuously while looking idle.
+
+The fix is to back the flag with `@AppStorage`, which SwiftUI may write to
+without side effects. Settled 2026-11-13 by `sample`, and confirmed by the
+process dropping from 100% to 0.0% CPU.
+
+A second busy loop was closed at the same time, before it could be hit: a
+`FileHandle.readabilityHandler` left in place after the far end closes is
+called again immediately and forever. It now clears itself on end of file.
 
 **X1-9. Is there an authentication step?** No. The app adds the charger with no
 password or PIN, and writes are accepted on a fresh connection with no

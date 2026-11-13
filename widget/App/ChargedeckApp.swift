@@ -58,15 +58,6 @@ final class AgentController: ObservableObject {
         }
     }
 
-    /// Whether to put an icon in the menu bar.
-    ///
-    /// Off is a real choice, not a hidden state. On a laptop with a notch the
-    /// menu bar runs out of room and the icon is simply never drawn, so the
-    /// app cannot depend on it being the way in.
-    @Published var showMenuBarIcon: Bool {
-        didSet { UserDefaults.standard.set(showMenuBarIcon, forKey: "showMenuBarIcon") }
-    }
-
     /// Start the agent as soon as the app launches.
     @Published var autoStart: Bool {
         didSet { UserDefaults.standard.set(autoStart, forKey: "autoStart") }
@@ -74,6 +65,7 @@ final class AgentController: ObservableObject {
 
     private var process: Process?
     private var watcher: DispatchSourceFileSystemObject?
+    private var poll: Timer?
 
     init() {
         let defaults = UserDefaults.standard
@@ -83,11 +75,29 @@ final class AgentController: ObservableObject {
         interval = defaults.object(forKey: "interval") as? Int ?? 60
         displayName = SharedStore.displayName ?? ""
         autoStart = defaults.object(forKey: "autoStart") as? Bool ?? true
-        showMenuBarIcon = defaults.object(forKey: "showMenuBarIcon") as? Bool ?? true
         connectMode = defaults.string(forKey: "connectMode") ?? "auto"
         state = SharedStore.load()
         watch()
+        pollState()
         if autoStart { start() }
+    }
+
+    /// Re-read the state file on a timer.
+    ///
+    /// Belt and braces alongside the file watcher, which depends on the
+    /// descriptor being re-opened every time the agent replaces the file.
+    /// Reading a small JSON file every few seconds costs nothing measurable,
+    /// and a menu bar that is a few seconds stale is still right, where one
+    /// frozen at whatever was true when the app launched is not.
+    ///
+    /// Added to the common run loop modes so it keeps firing while a menu is
+    /// open, which is exactly when somebody is looking at it.
+    private func pollState() {
+        let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.reload() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        poll = timer
     }
 
     /// Where the agent writes, which is the one path both sides agree on.
@@ -155,13 +165,21 @@ final class AgentController: ObservableObject {
         task.standardOutput = pipe
         task.standardError = pipe
         pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            let text = String(decoding: handle.availableData, as: UTF8.self)
-            guard !text.isEmpty else { return }
-            Task { @MainActor in
-                self?.lastLine = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let data = handle.availableData
+            // Empty means the far end closed. A readability handler left in
+            // place after that is called again immediately, forever, which
+            // is a busy loop on a background queue that nothing ever stops.
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                return
             }
+            let text = String(decoding: data, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return }
+            Task { @MainActor in self?.lastLine = text }
         }
         task.terminationHandler = { [weak self] _ in
+            pipe.fileHandleForReading.readabilityHandler = nil
             Task { @MainActor in self?.running = false }
         }
 
@@ -175,6 +193,9 @@ final class AgentController: ObservableObject {
     }
 
     func stop() {
+        if let pipe = process?.standardOutput as? Pipe {
+            pipe.fileHandleForReading.readabilityHandler = nil
+        }
         process?.terminate()
         process = nil
         running = false
@@ -275,16 +296,22 @@ final class AgentController: ObservableObject {
 /// only while something is actually charging.
 struct MenuBarLabel: View {
     let running: Bool
+    /// The reading to draw, pushed in by the controller's own poll.
+    ///
+    /// Emphatically not a `TimelineView`. One of those here wedges the whole
+    /// app: the menu bar host answers a timeline's request to be updated by
+    /// rebuilding the status item, which asks to be updated again, and with
+    /// `.periodic(from: .now, ...)` the next tick is always already due
+    /// because `.now` moves with every pass. The loop runs synchronously
+    /// inside `applicationWillFinishLaunching`, so the app never finishes
+    /// launching, never starts its run loop, and sits at a hundred per cent
+    /// of a core forever. Everything that looked separately broken, the
+    /// timers, the file watcher, the termination handler and the widget's
+    /// click never opening a window, was this one loop.
+    let state: ChargerState?
 
     var body: some View {
-        // Re-read on a schedule of SwiftUI's own, rather than relying on
-        // something telling the app the file changed. The label showed
-        // whatever the state had been when the app launched, for hours,
-        // because the file watcher behind that notification never fired.
-        TimelineView(.periodic(from: .now, by: 10)) { _ in
-            let state = SharedStore.load()
-            content(for: state)
-        }
+        content(for: state)
     }
 
     @ViewBuilder
@@ -355,6 +382,9 @@ struct ChannelRow: View {
 /// The dropdown: what the charger is doing, then the settings.
 struct MenuContent: View {
     @ObservedObject var agent: AgentController
+    /// Straight from the defaults, and deliberately not from the controller.
+    /// See the note on the same key in `ChargedeckApp`.
+    @AppStorage("showMenuBarIcon") private var showMenuBarIcon = true
     /// In the window there is room, and nothing to collapse for.
     var alwaysShowSettings = false
     @State private var showingSettings = false
@@ -419,12 +449,14 @@ struct MenuContent: View {
         }
         .padding(14)
         .frame(width: 320)
+        // Read once when the menu opens. Deliberately no timer here: a
+        // `Timer.publish(...).autoconnect()` built inside a body makes a new
+        // publisher on every pass, `onReceive` resubscribes to it, the
+        // handler changes published state, and that schedules another pass.
+        // The result is a view that rebuilds as fast as the machine can go
+        // and an app that sits at a hundred per cent of a core. The
+        // controller owns one timer instead, outside any view.
         .onAppear { agent.reload() }
-        .onReceive(
-            Timer.publish(every: 5, on: .main, in: .common).autoconnect()
-        ) { _ in
-            agent.reload()
-        }
     }
 
     private var header: some View {
@@ -513,7 +545,7 @@ struct MenuContent: View {
                 .font(.caption)
                 .controlSize(.small)
 
-            Toggle("Show an icon in the menu bar", isOn: $agent.showMenuBarIcon)
+            Toggle("Show an icon in the menu bar", isOn: $showMenuBarIcon)
                 .font(.caption)
                 .controlSize(.small)
             Text("With it off, open Chargedeck from Applications or click the widget to get back here.")
@@ -566,13 +598,28 @@ struct ChargedeckApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @StateObject private var agent = AgentController.shared
 
+    /// Whether to put an icon in the menu bar.
+    ///
+    /// Off is a real choice, not a hidden state. On a laptop with a notch the
+    /// menu bar runs out of room and the icon is simply never drawn, so the
+    /// app cannot depend on it being the way in.
+    ///
+    /// This must be `@AppStorage` and must not be a property of the
+    /// controller. `isInserted` is a two way binding and SwiftUI writes to
+    /// it. When it was backed by an `@Published` whose `didSet` wrote to the
+    /// defaults, that write published a change, which invalidated the scene,
+    /// which reconfigured the menu bar item, which wrote the binding again.
+    /// The app spun at a hundred per cent of a core and its run loop never
+    /// got a turn, so nothing timed, scheduled or delivered by the system
+    /// ever ran: no timers, no file watcher, no termination handler, and no
+    /// window when the widget was clicked.
+    @AppStorage("showMenuBarIcon") private var showMenuBarIcon = true
+
     var body: some Scene {
-        // Inserted by choice, because on a full menu bar it would not appear
-        // anyway and the owner needs a way to say so and stop looking for it.
-        MenuBarExtra(isInserted: $agent.showMenuBarIcon) {
+        MenuBarExtra(isInserted: $showMenuBarIcon) {
             MenuContent(agent: agent)
         } label: {
-            MenuBarLabel(running: agent.running)
+            MenuBarLabel(running: agent.running, state: agent.state)
         }
         .menuBarExtraStyle(.window)
     }
