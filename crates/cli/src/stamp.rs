@@ -10,11 +10,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Now, as `2026-11-11T22:30:00Z`.
 pub fn now() -> String {
-    let seconds = SystemTime::now()
+    rfc3339(unix_now())
+}
+
+/// Now, as a count of seconds since the epoch.
+///
+/// What the record stores. A session spans months and gets compared against
+/// others, and a plain integer is the only representation of a moment that
+/// sorts, subtracts and survives a file without a timezone argument.
+pub fn unix_now() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|since| since.as_secs() as i64)
-        .unwrap_or(0);
-    rfc3339(seconds)
+        .unwrap_or(0)
 }
 
 /// Format a count of seconds since the epoch as UTC.
@@ -24,6 +32,50 @@ pub fn rfc3339(epoch_seconds: i64) -> String {
     let (year, month, day) = civil_from_days(days);
     let (hour, minute, second) = (rest / 3600, (rest % 3600) / 60, rest % 60);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Read `2026-11-12T15:43:28Z` back into seconds since the epoch.
+///
+/// The inverse of [`rfc3339`], and only as fussy as it needs to be: the only
+/// timestamps it is ever given are ones this program wrote into a capture
+/// header. It accepts UTC and nothing else, because nothing else is written.
+pub fn from_rfc3339(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let (date, rest) = text.split_once('T')?;
+    let time = rest.strip_suffix('Z')?;
+
+    let mut parts = date.split('-');
+    let year: i64 = parts.next()?.parse().ok()?;
+    let month: u32 = parts.next()?.parse().ok()?;
+    let day: u32 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let mut clock = time.split(':');
+    let hour: i64 = clock.next()?.parse().ok()?;
+    let minute: i64 = clock.next()?.parse().ok()?;
+    let second: i64 = clock.next()?.parse().ok()?;
+    if clock.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// Turn a calendar date into a day count since 1970-01-01.
+///
+/// Howard Hinnant's `days_from_civil`, the other half of the pair below.
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    // Treat March as the first month, so the leap day falls at the end of the
+    // year and the rest of this is branch free.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let shifted_month = i64::from(month) + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * shifted_month + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 /// Turn a day count since 1970-01-01 into a calendar date.
@@ -58,6 +110,34 @@ mod tests {
         // A leap day, which is where this kind of arithmetic usually breaks.
         assert_eq!(rfc3339(1_709_164_800), "2024-02-29T00:00:00Z");
         assert_eq!(rfc3339(1_762_900_000), "2025-11-11T22:26:40Z");
+    }
+
+    #[test]
+    fn a_timestamp_reads_back_to_the_instant_it_was_written_from() {
+        for seconds in [
+            0,
+            1_000_000_000,
+            1_709_164_800,
+            1_762_900_000,
+            1_763_000_008,
+        ] {
+            assert_eq!(from_rfc3339(&rfc3339(seconds)), Some(seconds), "{seconds}");
+        }
+        // The header of a real capture in this repository.
+        assert_eq!(
+            from_rfc3339("2026-11-12T15:43:28Z").map(rfc3339),
+            Some("2026-11-12T15:43:28Z".to_string())
+        );
+    }
+
+    #[test]
+    fn anything_that_is_not_a_utc_timestamp_is_refused() {
+        assert_eq!(from_rfc3339("2026-11-12"), None);
+        assert_eq!(from_rfc3339("2026-11-12T15:43:28+01:00"), None);
+        assert_eq!(from_rfc3339("2026-11-12T15:43Z"), None);
+        assert_eq!(from_rfc3339("2026-13-12T15:43:28Z"), None);
+        assert_eq!(from_rfc3339("2026-11-12T25:43:28Z"), None);
+        assert_eq!(from_rfc3339(""), None);
     }
 
     #[test]

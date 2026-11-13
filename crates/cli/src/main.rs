@@ -24,6 +24,7 @@
 //! it is becomes a remembered fact within a week.
 
 mod args;
+mod history;
 mod report;
 mod snapshot;
 mod stamp;
@@ -33,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use chargedeck_ble::capture::{Capture, Direction, Event};
 use chargedeck_ble::{short, HostLink, Link, Target, Uuid};
+use chargedeck_history::Ledger;
 use chargedeck_x1::analyze::{analyse, group};
 use chargedeck_x1::frame::{guess_checksum, guess_framing};
 use chargedeck_x1::ovonic::{self, Reassembler};
@@ -157,7 +159,128 @@ async fn run(options: Options) -> Result<(), String> {
         Command::Agent { out } => agent(&options, out).await,
         Command::Probe { sweep, capture } => probe(&options, *sweep, capture.as_deref()).await,
         Command::Poke { frames, to } => poke(&options, frames, to.as_deref()).await,
+        Command::History { limit, pack } => {
+            history::show_sessions(&record(&options)?, *limit, pack.as_deref());
+            Ok(())
+        }
+        Command::Packs => {
+            history::show_packs(&record(&options)?);
+            Ok(())
+        }
+        Command::Pack { change } => amend(&options, change),
+        Command::Compact { keep_traces_days } => compact(&options, *keep_traces_days),
     }
+}
+
+/// Which state file the record sits beside, for a command run by hand.
+///
+/// These run from a terminal rather than from the app, so the path has to be
+/// worked out rather than passed in: whichever state file was named, or the
+/// one the installed app uses.
+fn state_file(options: &Options) -> String {
+    if options.state_file.is_empty() {
+        history::default_state_file()
+    } else {
+        options.state_file.clone()
+    }
+}
+
+/// Open the long term record for a command that only reads or edits it.
+fn record(options: &Options) -> Result<Ledger, String> {
+    let at = history::directory(&state_file(options), options.history.as_deref());
+    let ledger = Ledger::open(&at).map_err(|error| error.to_string())?;
+    for warning in ledger.warnings() {
+        eprintln!("history: {warning}");
+    }
+    Ok(ledger)
+}
+
+/// Rewrite the computed figures after the record has been changed by hand.
+///
+/// Without this, renaming a pack would leave the health view showing the old
+/// name until the next charge ended, which looks exactly like the rename
+/// having failed.
+fn refresh_metrics(options: &Options, ledger: &Ledger) {
+    let at = history::metrics_file(&state_file(options));
+    match history::metrics_json(ledger) {
+        Ok(json) => {
+            if let Err(error) = snapshot::write_atomically(&at.to_string_lossy(), &json) {
+                eprintln!("history: {error}");
+            }
+        }
+        Err(error) => eprintln!("history: {error}"),
+    }
+}
+
+/// Change something about a pack, or move a run between packs.
+fn amend(options: &Options, change: &args::PackChange) -> Result<(), String> {
+    use args::PackChange;
+
+    let mut ledger = record(options)?;
+    let report = |outcome: Result<(), chargedeck_history::ledger::Error>| -> Result<(), String> {
+        outcome.map_err(|error| error.to_string())
+    };
+
+    match change {
+        PackChange::Name { id, name } => {
+            report(ledger.rename(id, name))?;
+            println!("{id} is now called {name}.");
+        }
+        PackChange::Rate { id, mah } => {
+            report(ledger.set_rated(id, *mah))?;
+            match mah {
+                Some(mah) => {
+                    println!("{id} is rated {mah} mAh.");
+                    println!("Health is measured against that now, not against the earliest run.");
+                }
+                None => println!("{id} has no rating. Health falls back to the earliest run."),
+            }
+        }
+        PackChange::Retire { id, retired } => {
+            report(ledger.retire(id, *retired))?;
+            match retired {
+                true => println!(
+                    "{id} is out of service. Its history stays; new runs will not go to it."
+                ),
+                false => println!("{id} is back in service."),
+            }
+        }
+        PackChange::Add {
+            chemistry,
+            cells,
+            name,
+        } => {
+            let fingerprint = chargedeck_history::Fingerprint::new(chemistry, *cells);
+            let id = ledger
+                .add_pack(name, fingerprint, stamp::unix_now())
+                .map_err(|error| error.to_string())?;
+            println!("Added {id}.");
+            println!("Runs will not find it on their own: the charger cannot tell two");
+            println!("identical packs apart. Use `chargedeck pack move <run> {id}`.");
+        }
+        PackChange::Move { session, pack } => {
+            report(ledger.reassign(session, pack))?;
+            println!("{session} now belongs to {pack}.");
+        }
+    }
+    refresh_metrics(options, &ledger);
+    Ok(())
+}
+
+/// Rewrite the record with one line per run.
+fn compact(options: &Options, keep_traces_days: Option<u32>) -> Result<(), String> {
+    let mut ledger = record(options)?;
+    let cutoff = keep_traces_days.map(|days| stamp::unix_now() - i64::from(days) * 86_400);
+    let done = ledger.compact(cutoff).map_err(|error| error.to_string())?;
+    println!("{} line(s) became {}.", done.lines_before, done.lines_after);
+    if done.traces_pruned > 0 {
+        println!(
+            "{} run(s) lost their minute by minute detail. Totals and curves kept.",
+            done.traces_pruned
+        );
+    }
+    refresh_metrics(options, &ledger);
+    Ok(())
 }
 
 /// How to pick the device out of a scan, from the options.
@@ -555,6 +678,23 @@ async fn replay(options: &Options, path: &str, live: bool) -> Result<(), String>
     if let Some(device) = &capture.device {
         println!("{device}");
     }
+
+    // A capture can be fed into the record, which is how a charge that
+    // happened before any of this existed still counts. The capture carries
+    // its own start time, so the runs land where they really happened rather
+    // than all at once today.
+    let mut ledger = match &options.history {
+        Some(at) => {
+            println!("Recording what this capture contains into {at}.");
+            Some(Ledger::open(at).map_err(|error| error.to_string())?)
+        }
+        None => None,
+    };
+    let began = capture
+        .recorded
+        .as_deref()
+        .and_then(stamp::from_rfc3339)
+        .unwrap_or_else(stamp::unix_now);
     println!();
 
     let mut reassembler = Reassembler::new();
@@ -592,7 +732,25 @@ async fn replay(options: &Options, path: &str, live: bool) -> Result<(), String>
             if let Some(channel) = ovonic::parse_status(&frame, balance_ports) {
                 readings += 1;
                 report::reading(&channel, ovonic::parse_input(&frame), event.at);
+                if let Some(ledger) = ledger.as_mut() {
+                    let at = began + i64::try_from(event.at.as_secs()).unwrap_or(0);
+                    let reading = history::reading(&channel, at);
+                    for change in ledger.observe(&reading).map_err(|e| e.to_string())? {
+                        if change.phase == chargedeck_history::Phase::Closed {
+                            announce(ledger, &change.session);
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    // The capture ends where it ends, which for a charge still running means
+    // the run has to be written off rather than left open forever.
+    if let Some(ledger) = ledger.as_mut() {
+        let last = began + i64::try_from(previous.as_secs()).unwrap_or(0);
+        for change in ledger.tick(last + 86_400).map_err(|e| e.to_string())? {
+            announce(ledger, &change.session);
         }
     }
 
@@ -611,12 +769,12 @@ async fn replay(options: &Options, path: &str, live: bool) -> Result<(), String>
 async fn snapshot_once(options: &Options, out: Option<&str>) -> Result<(), String> {
     let outcome = snapshot::sample(options).await;
     let json = match &outcome {
-        Ok(sample) => snapshot::to_json(sample, None),
+        Ok(sample) => snapshot::to_json(sample, None, &[]),
         // A charger that is switched off is news, not an absence of news. The
         // widget needs to be told, or it goes on showing the last reading with
         // nothing to say how old it is, and a charger that finished looks
         // exactly like a charger that is unplugged.
-        Err(error) => snapshot::to_json(&snapshot::Sample::default(), Some(error)),
+        Err(error) => snapshot::to_json(&snapshot::Sample::default(), Some(error), &[]),
     };
     match out {
         Some(path) => {
@@ -645,6 +803,25 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
         options.every.as_secs_f64(),
         options.connect
     );
+
+    // The long term record. Opening it is allowed to fail without taking the
+    // agent down: a widget that still shows the charger is worth more than
+    // one that refuses to start because a history file is unreadable.
+    let record = history::directory(out, options.history.as_deref());
+    let metrics_at = history::metrics_file(out);
+    let mut ledger = match Ledger::open(&record) {
+        Ok(ledger) => {
+            for warning in ledger.warnings() {
+                eprintln!("history: {warning}");
+            }
+            println!("Recording charges into {}.", record.display());
+            Some(ledger)
+        }
+        Err(error) => {
+            eprintln!("history: not recording, {error}");
+            None
+        }
+    };
 
     let mut passes = 0u64;
     let mut failures = 0u64;
@@ -684,12 +861,19 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
                     }
                 }
 
+                // Feed the record before writing anything out, so the
+                // reading and the figures computed from it agree.
+                let live = match ledger.as_mut() {
+                    Some(ledger) => record_sample(ledger, sample, &metrics_at),
+                    None => Vec::new(),
+                };
+
                 if last_write.is_none_or(|at| at.elapsed() >= options.every) {
                     // Being unable to write is fatal, unlike being unable to
                     // read the charger. Nothing downstream would ever see
                     // anything again, so carrying on would be pretending to
                     // work.
-                    snapshot::write_atomically(out, &snapshot::to_json(sample, None))?;
+                    snapshot::write_atomically(out, &snapshot::to_json(sample, None, &live))?;
                     last_write = Some(Instant::now());
                 }
             }
@@ -705,10 +889,18 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
                 eprintln!(
                     "pass failed after {PASS_ATTEMPTS} attempts ({consecutive} in a row): {error}"
                 );
+                // A charger that has gone away cannot finish the run it was
+                // on. The record closes it after a while rather than leaving
+                // it open to swallow whatever happens next.
+                if let Some(ledger) = ledger.as_mut() {
+                    if let Err(error) = ledger.tick(stamp::unix_now()) {
+                        eprintln!("history: {error}");
+                    }
+                }
                 if consecutive >= FAILURES_BEFORE_REPORTING {
                     snapshot::write_atomically(
                         out,
-                        &snapshot::to_json(&snapshot::Sample::default(), Some(error)),
+                        &snapshot::to_json(&snapshot::Sample::default(), Some(error), &[]),
                     )?;
                 } else {
                     // Leave the last good reading in place. It carries its
@@ -737,6 +929,102 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
                 return Ok(());
             }
         }
+    }
+}
+
+/// Put a reading into the record, and get back what it knows about now.
+///
+/// Returns one entry per channel carrying the pack and the time remaining,
+/// which is everything the widget shows that a single frame cannot supply.
+/// Failures here are reported and swallowed: the record going wrong is not a
+/// reason to stop showing the charger.
+fn record_sample(
+    ledger: &mut Ledger,
+    sample: &snapshot::Sample,
+    metrics_at: &std::path::Path,
+) -> Vec<snapshot::Live> {
+    let at = stamp::unix_now();
+    let mut live = Vec::new();
+    let mut closed_any = false;
+
+    for channel in &sample.channels {
+        let reading = history::reading(channel, at);
+        match ledger.observe(&reading) {
+            Ok(changes) => {
+                closed_any |= changes
+                    .iter()
+                    .any(|change| change.phase == chargedeck_history::Phase::Closed);
+                for change in changes {
+                    if change.phase == chargedeck_history::Phase::Closed {
+                        announce(ledger, &change.session);
+                    }
+                }
+            }
+            Err(error) => eprintln!("history: {error}"),
+        }
+
+        let session = ledger.in_progress(channel.index).cloned();
+        let pack = session.as_ref().and_then(|session| session.pack.clone());
+        let estimate = ledger.eta(channel.index, &reading);
+        live.push(snapshot::Live {
+            channel: channel.index,
+            pack_name: pack
+                .as_deref()
+                .and_then(|id| ledger.packs().get(id))
+                .map(|pack| pack.name.clone()),
+            pack,
+            session: session.map(|session| session.id),
+            eta_s: estimate.map(|eta| eta.seconds),
+            eta_basis: estimate.map(|eta| eta.basis.why()),
+            eta_measured: estimate.is_some_and(|eta| eta.basis.is_measured()),
+        });
+    }
+
+    // The computed figures only move when a run ends, so they are rewritten
+    // then rather than every minute. A health view reads a file that changes
+    // a few times a day, not one that churns.
+    if closed_any || !metrics_at.exists() {
+        match history::metrics_json(ledger) {
+            Ok(json) => {
+                if let Err(error) = snapshot::write_atomically(&metrics_at.to_string_lossy(), &json)
+                {
+                    eprintln!("history: {error}");
+                }
+            }
+            Err(error) => eprintln!("history: {error}"),
+        }
+    }
+
+    live
+}
+
+/// Say on the terminal that a run finished, and what it measured.
+fn announce(ledger: &Ledger, session: &chargedeck_history::Session) {
+    let name = session
+        .pack
+        .as_deref()
+        .and_then(|id| ledger.packs().get(id))
+        .map(|pack| pack.name.clone())
+        .unwrap_or_else(|| "an unknown pack".to_string());
+    let how = if session.complete {
+        "finished"
+    } else {
+        "stopped early"
+    };
+    let took = session
+        .seconds()
+        .map(history::clock)
+        .unwrap_or_else(|| "an unknown time".to_string());
+    let moved = session
+        .charge_mah
+        .map(|mah| format!("{mah} mAh"))
+        .unwrap_or_else(|| "an unknown amount".to_string());
+    println!(
+        "Channel {}: {name} {how} after {took}, {moved}.",
+        session.channel
+    );
+    if let Some(capacity) = session.measured_capacity_mah() {
+        println!("  That run measures the pack at about {capacity} mAh.");
     }
 }
 

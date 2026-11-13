@@ -210,17 +210,42 @@ pub async fn sample(options: &Options) -> Result<Sample, String> {
     outcome
 }
 
+/// What the record adds to a channel that is being read right now.
+///
+/// The decoder cannot know any of this. Which pack is on the clamps and how
+/// much longer it has both come from months of past runs, so they are
+/// computed next to the record and handed in here rather than being faked
+/// anywhere closer to the radio.
+#[derive(Debug, Clone, Default)]
+pub struct Live {
+    /// Which channel this is about.
+    pub channel: u8,
+    /// The identifier of the pack believed to be on it.
+    pub pack: Option<String>,
+    /// What the owner calls that pack.
+    pub pack_name: Option<String>,
+    /// The run in progress.
+    pub session: Option<String>,
+    /// Seconds remaining, where anything can be said.
+    pub eta_s: Option<u32>,
+    /// Where that estimate came from, in words.
+    pub eta_basis: Option<String>,
+    /// Whether the estimate rests on past runs rather than on a guess.
+    pub eta_measured: bool,
+}
+
 /// Render a sample as the JSON the widget reads.
 ///
 /// Absent readings are `null` rather than zero, all the way through. A
 /// charger with no pack on a channel reports no cell count and no percentage,
 /// and a widget drawing those as zero would show an empty pack sitting at
 /// nought percent, which is a different and alarming claim.
-pub fn to_json(sample: &Sample, error: Option<&str>) -> String {
+pub fn to_json(sample: &Sample, error: Option<&str>, live: &[Live]) -> String {
     let channels: Vec<serde_json::Value> = sample
         .channels
         .iter()
         .map(|channel| {
+            let extra = live.iter().find(|entry| entry.channel == channel.index);
             serde_json::json!({
                 "label": channel.label(),
                 "index": channel.index,
@@ -242,6 +267,12 @@ pub fn to_json(sample: &Sample, error: Option<&str>) -> String {
                 "target_ma": channel.target_ma,
                 "busy": channel.activity != chargedeck_x1::Activity::Idle
                     && channel.activity != chargedeck_x1::Activity::Unknown,
+                "pack": extra.and_then(|entry| entry.pack.clone()),
+                "pack_name": extra.and_then(|entry| entry.pack_name.clone()),
+                "session": extra.and_then(|entry| entry.session.clone()),
+                "eta_s": extra.and_then(|entry| entry.eta_s),
+                "eta_basis": extra.and_then(|entry| entry.eta_basis.clone()),
+                "eta_measured": extra.is_some_and(|entry| entry.eta_measured),
             })
         })
         .collect();
@@ -340,7 +371,7 @@ mod tests {
 
     #[test]
     fn the_json_carries_what_a_widget_needs_to_draw() {
-        let text = to_json(&charging(), None);
+        let text = to_json(&charging(), None, &[]);
         let value: serde_json::Value = serde_json::from_str(&text).expect("not valid JSON");
         assert_eq!(value["ok"], true);
         assert_eq!(value["device"]["firmware"], "1.0.4");
@@ -358,7 +389,7 @@ mod tests {
 
     #[test]
     fn an_absent_reading_is_null_rather_than_zero() {
-        let text = to_json(&charging(), None);
+        let text = to_json(&charging(), None, &[]);
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         // The idle channel has no pack, so it has no percentage. Drawing that
         // as nought percent would claim a flat pack that is not there.
@@ -369,7 +400,7 @@ mod tests {
 
     #[test]
     fn a_failed_pass_still_produces_readable_json() {
-        let text = to_json(&Sample::default(), Some("no charger answered"));
+        let text = to_json(&Sample::default(), Some("no charger answered"), &[]);
         let value: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(value["ok"], false);
         assert_eq!(value["error"], "no charger answered");

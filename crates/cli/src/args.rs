@@ -19,6 +19,9 @@ const DEFAULT_WATCH_SECONDS: u64 = 120;
 /// able to connect. Faster buys nothing a human can see.
 const DEFAULT_AGENT_SECONDS: u64 = 60;
 
+/// How many runs `history` prints by default.
+const DEFAULT_HISTORY_LIMIT: usize = 20;
+
 /// How many frames to see before trying to infer a field map.
 ///
 /// Sixty, because inference leans on a field having moved, and a charger
@@ -71,6 +74,28 @@ pub enum Command {
         /// Record everything written and heard to this file.
         capture: Option<String>,
     },
+    /// List the runs on record.
+    History {
+        /// How many to show.
+        limit: usize,
+        /// Only runs belonging to this pack.
+        pack: Option<String>,
+    },
+    /// List the packs on record and what is known about each.
+    Packs,
+    /// Change something about a pack, or move a run between packs.
+    Pack {
+        /// Which change.
+        change: PackChange,
+    },
+    /// Rewrite the record with one line per run.
+    Compact {
+        /// Keep the minute by minute trace of runs this many days old.
+        ///
+        /// Nothing older keeps one. The totals and the curve always survive,
+        /// so the health figures and the time estimates are untouched.
+        keep_traces_days: Option<u32>,
+    },
     /// Write bytes to a characteristic and print whatever comes back.
     Poke {
         /// The frames to write, in order, in any hex spelling.
@@ -80,6 +105,48 @@ pub enum Command {
         frames: Vec<Vec<u8>>,
         /// Which characteristic, or the only writable one if left out.
         to: Option<String>,
+    },
+}
+
+/// Something to change about the record of packs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackChange {
+    /// Call a pack something else.
+    Name {
+        /// Which pack.
+        id: String,
+        /// What to call it.
+        name: String,
+    },
+    /// Record the capacity printed on the label.
+    Rate {
+        /// Which pack.
+        id: String,
+        /// Milliamp hours, or nothing to clear it.
+        mah: Option<u32>,
+    },
+    /// Take a pack out of service, or put it back.
+    Retire {
+        /// Which pack.
+        id: String,
+        /// Whether it is out of service.
+        retired: bool,
+    },
+    /// Add a pack by hand, for a battery identical to one already known.
+    Add {
+        /// Its chemistry, as the charger spells it.
+        chemistry: String,
+        /// How many cells.
+        cells: u8,
+        /// What to call it.
+        name: String,
+    },
+    /// Move a run to a different pack.
+    Move {
+        /// Which run.
+        session: String,
+        /// Which pack it really was.
+        pack: String,
     },
 }
 
@@ -150,6 +217,10 @@ pub struct Options {
     pub every: Duration,
     /// How the agent should treat the Bluetooth link.
     pub connect: Connect,
+    /// Where the long term record lives, when not beside the state file.
+    pub history: Option<String>,
+    /// Which state file the history commands should read the record beside.
+    pub state_file: String,
 }
 
 /// What to print for `--help`.
@@ -172,6 +243,19 @@ COMMANDS:
     poke <hex> [--to X]   Write bytes to a characteristic and print the reply.
                           Repeat --then <hex> to send more frames in order.
 
+THE RECORD:
+    packs                 Every pack, its cycle count and its health.
+    history               The runs on record, newest first.
+    pack name <id> <text>     Call a pack something else.
+    pack rate <id> <mah>      Record the capacity on its label. 0 clears it.
+    pack retire <id>          Take a pack out of service.
+    pack restore <id>         Put it back.
+    pack add <chem> <cells> <name>
+                              Add a second pack of a shape already known, so
+                              two identical batteries can be told apart.
+    pack move <run> <pack>    Say a run belonged to a different pack.
+    compact               Rewrite the record with one line per run.
+
 OPTIONS:
     --name <text>         Only consider devices whose name contains this.
     --id <text>           Connect to this device, as scan printed its id.
@@ -188,6 +272,10 @@ OPTIONS:
     --every <n>           Seconds between agent readings. Default 60.
     --connect <mode>      auto, hold or sample. How to treat the link.
                           auto holds it while charging and lets go when idle.
+    --history <dir>       Where the record lives. Beside --out by default.
+    --limit <n>           How many runs history prints. Default 20.
+    --pack <id>           With history, only this pack's runs.
+    --keep-traces <days>  With compact, how much detail to keep.
     --capture <file>      With probe, record everything written and heard.
     --raw                 Print every frame, not just the decoded summary.
     --all                 With scan, print every device rather than likely ones.
@@ -231,6 +319,10 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
     let mut every = DEFAULT_AGENT_SECONDS;
     let mut connect = Connect::default();
     let mut learn_after = DEFAULT_LEARN_AFTER;
+    let mut history = None;
+    let mut pack: Option<String> = None;
+    let mut limit = DEFAULT_HISTORY_LIMIT;
+    let mut keep_traces_days = None;
     let mut positional: Vec<String> = Vec::new();
 
     let mut index = 0;
@@ -285,6 +377,20 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
                 };
             }
             "--capture" => capture = Some(value("--capture")?),
+            "--history" => history = Some(value("--history")?),
+            "--pack" => pack = Some(value("--pack")?),
+            "--limit" => {
+                limit = value("--limit")?
+                    .parse()
+                    .map_err(|_| "--limit wants a number".to_string())?
+            }
+            "--keep-traces" => {
+                keep_traces_days = Some(
+                    value("--keep-traces")?
+                        .parse()
+                        .map_err(|_| "--keep-traces wants a number of days".to_string())?,
+                )
+            }
             "-h" | "--help" => return Err(String::new()),
             other if other.starts_with('-') => return Err(format!("{other} is not an option")),
             other => positional.push(other.to_string()),
@@ -333,6 +439,12 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
             frames.extend(then);
             Command::Poke { frames, to }
         }
+        "history" | "runs" => Command::History { limit, pack },
+        "packs" => Command::Packs,
+        "pack" => Command::Pack {
+            change: pack_change(&positional)?,
+        },
+        "compact" => Command::Compact { keep_traces_days },
         other => return Err(format!("{other} is not a command")),
     };
 
@@ -350,7 +462,86 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
         no_response,
         every: Duration::from_secs(every.max(5)),
         connect,
+        history,
+        state_file: out.unwrap_or_default(),
     })
+}
+
+/// Parse the words after `pack`.
+///
+/// Subcommands rather than switches because every one of these takes a
+/// different shape, and `pack rate lihv-6s 1050` reads better than four
+/// mutually exclusive flags that have to be checked against each other.
+fn pack_change(words: &[String]) -> Result<PackChange, String> {
+    let verb = words
+        .first()
+        .ok_or_else(|| "pack needs name, rate, retire, restore, add or move".to_string())?;
+    let rest = &words[1..];
+    let first = |what: &str| -> Result<String, String> {
+        rest.first()
+            .cloned()
+            .ok_or_else(|| format!("pack {verb} needs {what}"))
+    };
+
+    match verb.as_str() {
+        "name" => {
+            let id = first("a pack")?;
+            let name = rest[1..].join(" ");
+            if name.trim().is_empty() {
+                return Err("pack name needs something to call it".to_string());
+            }
+            Ok(PackChange::Name { id, name })
+        }
+        "rate" => {
+            let id = first("a pack")?;
+            let mah: u32 = rest
+                .get(1)
+                .ok_or_else(|| "pack rate needs a capacity in mAh".to_string())?
+                .parse()
+                .map_err(|_| "pack rate wants a number of mAh".to_string())?;
+            Ok(PackChange::Rate {
+                id,
+                // Zero is how the capacity gets cleared again, since there is
+                // no such thing as a pack that holds nothing.
+                mah: (mah > 0).then_some(mah),
+            })
+        }
+        "retire" => Ok(PackChange::Retire {
+            id: first("a pack")?,
+            retired: true,
+        }),
+        "restore" => Ok(PackChange::Retire {
+            id: first("a pack")?,
+            retired: false,
+        }),
+        "add" => {
+            let chemistry = first("a chemistry, such as LiHV")?;
+            let cells: u8 = rest
+                .get(1)
+                .ok_or_else(|| "pack add needs a cell count".to_string())?
+                .trim_end_matches(['s', 'S'])
+                .parse()
+                .map_err(|_| "pack add wants a cell count, such as 6".to_string())?;
+            Ok(PackChange::Add {
+                chemistry,
+                cells,
+                name: rest
+                    .get(2..)
+                    .map(|words| words.join(" "))
+                    .unwrap_or_default(),
+            })
+        }
+        "move" => Ok(PackChange::Move {
+            session: first("a run")?,
+            pack: rest
+                .get(1)
+                .cloned()
+                .ok_or_else(|| "pack move needs a pack to move it to".to_string())?,
+        }),
+        other => Err(format!(
+            "{other} is not name, rate, retire, restore, add or move"
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -393,6 +584,123 @@ mod tests {
                 to: Some("FFF2".to_string()),
             }
         );
+    }
+
+    #[test]
+    fn the_record_commands_parse() {
+        assert_eq!(parsed("packs").unwrap().command, Command::Packs);
+        assert_eq!(
+            parsed("history --limit 5 --pack lihv-6s").unwrap().command,
+            Command::History {
+                limit: 5,
+                pack: Some("lihv-6s".to_string()),
+            }
+        );
+        // A sensible default rather than every run ever recorded.
+        assert_eq!(
+            parsed("history").unwrap().command,
+            Command::History {
+                limit: 20,
+                pack: None
+            }
+        );
+        assert_eq!(
+            parsed("compact --keep-traces 90").unwrap().command,
+            Command::Compact {
+                keep_traces_days: Some(90)
+            }
+        );
+    }
+
+    #[test]
+    fn a_pack_can_be_named_in_words_that_contain_spaces() {
+        assert_eq!(
+            parsed("pack name lihv-6s Tattu R-Line 1050")
+                .unwrap()
+                .command,
+            Command::Pack {
+                change: PackChange::Name {
+                    id: "lihv-6s".to_string(),
+                    name: "Tattu R-Line 1050".to_string(),
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn a_rating_of_nought_clears_it_rather_than_claiming_an_empty_pack() {
+        let cleared = parsed("pack rate lihv-6s 0").unwrap().command;
+        assert_eq!(
+            cleared,
+            Command::Pack {
+                change: PackChange::Rate {
+                    id: "lihv-6s".to_string(),
+                    mah: None
+                }
+            }
+        );
+        assert_eq!(
+            parsed("pack rate lihv-6s 1050").unwrap().command,
+            Command::Pack {
+                change: PackChange::Rate {
+                    id: "lihv-6s".to_string(),
+                    mah: Some(1050)
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn a_cell_count_is_accepted_the_way_people_write_it() {
+        for spelling in ["6", "6S", "6s"] {
+            assert_eq!(
+                parsed(&format!("pack add LiHV {spelling} Spare"))
+                    .unwrap()
+                    .command,
+                Command::Pack {
+                    change: PackChange::Add {
+                        chemistry: "LiHV".to_string(),
+                        cells: 6,
+                        name: "Spare".to_string(),
+                    }
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn retire_and_restore_are_the_same_change_either_way_round() {
+        assert_eq!(
+            parsed("pack retire lihv-6s").unwrap().command,
+            Command::Pack {
+                change: PackChange::Retire {
+                    id: "lihv-6s".to_string(),
+                    retired: true
+                }
+            }
+        );
+        assert_eq!(
+            parsed("pack restore lihv-6s").unwrap().command,
+            Command::Pack {
+                change: PackChange::Retire {
+                    id: "lihv-6s".to_string(),
+                    retired: false
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn an_incomplete_pack_command_says_what_is_missing() {
+        assert!(parsed("pack").unwrap_err().contains("name, rate, retire"));
+        assert!(parsed("pack name").unwrap_err().contains("needs a pack"));
+        assert!(parsed("pack name lihv-6s").unwrap_err().contains("call it"));
+        assert!(parsed("pack rate lihv-6s").unwrap_err().contains("mAh"));
+        assert!(parsed("pack rate lihv-6s lots")
+            .unwrap_err()
+            .contains("number"));
+        assert!(parsed("pack move c1-1").unwrap_err().contains("move it to"));
+        assert!(parsed("pack sing lihv-6s").unwrap_err().contains("is not"));
     }
 
     #[test]
