@@ -329,6 +329,9 @@ fn activity(code: u8) -> Activity {
     match code {
         0 => Activity::Idle,
         1 => Activity::Charging,
+        // Seen when a 6S pack finished: the channel reported 3 at 100 percent
+        // and then fell back to 0 once the pack was unplugged.
+        3 => Activity::Done,
         other => Activity::Code(other),
     }
 }

@@ -384,6 +384,7 @@ the chemistry byte says LiHV independently.
 | --- | --- | --- |
 | currentOperatingStatus | 0 | idle |
 | currentOperatingStatus | 1 | charging |
+| currentOperatingStatus | 3 | done, seen at 100 percent as a charge finished |
 | batteryType | 1 | LiHV, confirmed by the 4.255 V a cell target alongside it |
 
 The rest of both enums are still guesses and are kept as numbers rather than

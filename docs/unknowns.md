@@ -17,7 +17,8 @@ What would settle it: set each chemistry on the charger in turn and read the
 byte.
 
 **X1-15. What do the rest of the operating status codes mean?**
-0 is idle and 1 is charging, both confirmed. Discharge, storage, balance and
+0 is idle, 1 is charging and 3 is done, all three confirmed, the last by
+catching a 6S pack as it finished at 100 percent. Discharge, storage, balance and
 the finished state are unknown, and the app treats codes around 53 and 57 to 65
 specially, which suggests the error codes live up there. What would settle it:
 run a discharge and a storage program, and let a charge finish.

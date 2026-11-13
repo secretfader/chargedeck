@@ -15,19 +15,38 @@ C5 plugged in. An ESP32 only earns a place here later, if you want a logger
 that keeps running after you close the lid, and a sniffer only matters if we
 end up needing to watch the phone app's own traffic from outside.
 
-## What You Can Do Right Now
+## Getting It Running
 
 ```sh
-cargo run -p chargedeck-cli -- scan                       # what's in range
-cargo run -p chargedeck-cli -- gatt --name "X1 Ultra"     # what it exposes
-cargo run -p chargedeck-cli -- probe --name "X1 Ultra"    # try to wake it up
-cargo run -p chargedeck-cli -- capture captures/a.txt     # record a charge
-cargo run -p chargedeck-cli -- analyze captures/a.txt     # what do those bytes mean
-cargo run -p chargedeck-cli -- watch --name "X1 Ultra"    # use what we know
+make install     # build everything, install the app, launch it
+make watch       # or just watch the charger in the terminal
+make check       # format, lint, 77 tests, no hardware needed
+make             # list every target
 ```
 
-`analyze` and `replay` need no radio at all, so most of the work on the decoder
-happens with a capture file and no battery anywhere near the bench.
+`make install` puts Chargedeck in your menu bar. To put the widget on the
+desktop: right click the desktop, choose Edit Widgets, find Chargedeck, and
+drag the size you want.
+
+The version lives in `Cargo.toml` and nowhere else; the Makefile feeds it to
+the app, so a release is one number to change.
+
+## The Command Line Tool
+
+```sh
+chargedeck watch                     # live telemetry, both channels
+chargedeck snapshot                  # one reading, as JSON
+chargedeck scan                      # what Bluetooth devices are in range
+chargedeck gatt                      # what the charger exposes
+chargedeck capture captures/a.txt    # record a session
+chargedeck replay captures/a.txt     # decode one back, no radio needed
+chargedeck analyze captures/a.txt    # work out what unknown bytes mean
+chargedeck poke <hex> --then <hex>   # send raw frames and see the replies
+```
+
+`replay` and `analyze` need no radio, so decoder work happens against a capture
+file with no battery anywhere near the bench. That is how the byte stuffing bug
+was found and proved.
 
 ## Where Things Stand
 
@@ -93,20 +112,14 @@ readings on purpose, so your phone app can still reach the charger in the gaps.
 
 ## How It's Put Together
 
-Three crates, and the boundary between them is what keeps the decoder testable
-while the protocol is still moving:
-
-- **`crates/ble`** is the GATT boundary: connect, list, subscribe, write, wait.
-  `HostLink` backs it with CoreBluetooth, and `Replay` backs it with a recorded
-  capture, so the same code path that a radio drives can be driven by a file.
-- **`crates/x1`** is sans-IO. It opens no radio and reads no clock. `frame`
-  finds where frames start and stop, `analyze` works out what the bytes inside
-  mean, `decode` applies a field map, and `telemetry` is the output shape.
+- **`crates/ble`** is the GATT boundary: connect, list, subscribe, write, wait,
+  backed by CoreBluetooth. It also owns the capture file format.
+- **`crates/x1`** is sans-IO. It opens no radio and reads no clock. `ovonic` is
+  the protocol, `telemetry` is the output shape, and `frame` and `analyze` are
+  the tools that worked the protocol out, kept because the job isn't quite
+  finished.
 - **`crates/cli`** is the `chargedeck` binary and everything it prints.
-
-The field map is data, not code. Correcting a wrong offset is one line in a
-table instead of a rewrite, which matters a lot when every entry starts life as
-a guess.
+- **`widget/`** is the menu bar app and the desktop widget.
 
 ## How the Analysis Works
 
@@ -133,15 +146,15 @@ is becomes a remembered fact inside a week.
 ## Tests
 
 ```sh
-cargo test          # 59 tests, no hardware needed
-cargo clippy --all-targets
+make check
 ```
 
-Two of those tests were written before the code was right and caught real bugs:
-a framer that dropped a byte to resynchronise and then waited for bytes it
-already had, and a cell block detector that preferred the misread of a run to
-the run itself, which quietly turned the fourth cell into whatever byte
-happened to follow it.
+77 tests, no hardware needed. The ones worth knowing about are pinned to frames
+the charger actually sent, rather than to my reading of the decompiled app, and
+several exist because they caught real bugs: a frame one byte longer than its
+length claimed, a power field read as a current that printed 0.04 A against a 2
+amp charge, and a cell block detector that preferred the misread of a run to the
+run itself.
 
 ## Next
 

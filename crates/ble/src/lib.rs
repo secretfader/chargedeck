@@ -4,12 +4,10 @@
 //! list what the device exposes, subscribe, write, wait for a notification.
 //! Nothing above it knows whether the bytes came off a radio or out of a file.
 //!
-//! That boundary is the whole reason the decoder is testable. The Ovonic's
-//! protocol is not documented anywhere, so the only way to learn it is to
-//! record real traffic and stare at it. [`Replay`] feeds a recorded session
-//! back through the same code path a radio drives, which means a decoder fix
-//! is a unit test rather than another trip to the bench with a battery on
-//! charge.
+//! Recorded sessions live in [`capture`], which is what makes decoder work
+//! possible without a charger, a pack and a bench: a capture taken once can
+//! be replayed as many times as it takes, and one that caught something odd
+//! becomes a regression test for the fix.
 //!
 //! # How this differs from a transport for a known device
 //!
@@ -22,11 +20,9 @@
 
 pub mod capture;
 mod host;
-mod replay;
 
 pub use capture::{Capture, Direction, Event};
 pub use host::{HostLink, Sighting, Survey, Target};
-pub use replay::Replay;
 
 use std::time::Duration;
 

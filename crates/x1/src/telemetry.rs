@@ -223,43 +223,6 @@ impl Channel {
     }
 }
 
-/// The whole charger at a moment.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Snapshot {
-    /// Both channels.
-    pub channels: [Channel; CHANNELS],
-    /// Input voltage in millivolts, which on DC is the supply battery.
-    pub input_mv: Option<u32>,
-    /// Internal temperature in tenths of a degree Celsius.
-    pub internal_dc: Option<i16>,
-    /// Firmware version as the charger reports it.
-    pub firmware: Option<String>,
-    /// Fields seen in the frame that nothing is known about yet.
-    ///
-    /// Carried through rather than dropped, so a long run logs the bytes that
-    /// are still a mystery alongside the ones that are not. This is how the
-    /// field map gets filled in without a second bench session.
-    pub unexplained: Vec<(String, u32)>,
-}
-
-impl Snapshot {
-    /// A snapshot with the channels numbered the way the panel numbers them.
-    pub fn new() -> Self {
-        let mut snapshot = Snapshot::default();
-        for (index, channel) in snapshot.channels.iter_mut().enumerate() {
-            channel.index = index as u8 + 1;
-        }
-        snapshot
-    }
-
-    /// Whether anything is known at all.
-    pub fn is_empty(&self) -> bool {
-        self.channels.iter().all(Channel::is_empty)
-            && self.input_mv.is_none()
-            && self.internal_dc.is_none()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,13 +323,5 @@ mod tests {
         };
         assert!(!channel.is_empty());
         assert_eq!(channel.chemistry.to_string(), "LiHV");
-    }
-
-    #[test]
-    fn a_new_snapshot_numbers_channels_from_one() {
-        let snapshot = Snapshot::new();
-        assert_eq!(snapshot.channels[0].index, 1);
-        assert_eq!(snapshot.channels[1].index, 2);
-        assert!(snapshot.is_empty());
     }
 }

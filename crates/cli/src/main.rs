@@ -32,13 +32,11 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use chargedeck_ble::capture::{Capture, Direction, Event};
-use chargedeck_ble::{short, HostLink, Link, Replay, Target, Uuid};
+use chargedeck_ble::{short, HostLink, Link, Target, Uuid};
 use chargedeck_x1::analyze::{analyse, group};
-use chargedeck_x1::decode::{infer, Reading};
 use chargedeck_x1::frame::{guess_checksum, guess_framing};
 use chargedeck_x1::ovonic::{self, Reassembler};
 use chargedeck_x1::telemetry;
-use chargedeck_x1::{Decoder, Profile};
 
 use args::{Command, Options};
 
@@ -471,40 +469,6 @@ async fn listen(
     outcome
 }
 
-/// Try to work out a field map from what has arrived so far.
-///
-/// Prints what it found either way. A failure to infer anything is not a
-/// failure of the run: it usually means no pack was on charge, and saying so is
-/// more use than silence.
-fn learn(seen: &[(String, Vec<u8>)], base: Profile) -> Option<Profile> {
-    let groups = group(seen, Some(0));
-    let biggest = groups.first()?;
-    let analysis = analyse(biggest);
-    let message = infer(&analysis, biggest.opcode, biggest.len);
-
-    println!();
-    match &message {
-        Some(_) => {
-            println!("--- after {} frames, a guess at the layout ---", seen.len());
-            report::analysis(&analysis);
-            println!();
-            println!("Decoding on that guess from here. Every line below says so.");
-        }
-        None => {
-            println!(
-                "--- after {} frames, no layout could be guessed ---",
-                seen.len()
-            );
-            println!("No run of cell voltages turned up. If a pack is on charge, the cells are");
-            println!("not two byte millivolts, and `chargedeck capture` then `analyze` is the");
-            println!("way to find out what they are instead.");
-        }
-    }
-    println!();
-
-    Some(base.with_message(message?))
-}
-
 /// Analyse a capture, with no radio involved.
 fn analyze(path: &str) -> Result<(), String> {
     let text =
@@ -574,69 +538,72 @@ fn analyze(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Run a capture back through the decoder.
+/// Run a capture back through the real decoder.
+///
+/// The same parser the radio drives, fed from a file. This is what makes a
+/// decoder change testable without a charger, a pack and a bench, and what
+/// turned the stuffed byte bug from a guess into a demonstration.
 async fn replay(options: &Options, path: &str, live: bool) -> Result<(), String> {
     let text =
         std::fs::read_to_string(path).map_err(|error| format!("could not read {path}: {error}"))?;
     let capture = Capture::parse(&text).map_err(|error| format!("{path}: {error}"))?;
-    let mut link = Replay::new(&capture).paced(live);
-    link.connect().await.map_err(|error| error.to_string())?;
 
     println!(
         "Replaying {path}{}.",
         if live { " at the original pace" } else { "" }
     );
+    if let Some(device) = &capture.device {
+        println!("{device}");
+    }
     println!();
 
-    let mut decoder = Decoder::new(Profile::x1_ultra());
-    let mut seen: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut learned = false;
+    let mut reassembler = Reassembler::new();
+    let mut balance_ports = telemetry::MAX_CELLS;
+    let mut frames = 0usize;
+    let mut bad = 0usize;
+    let mut readings = 0usize;
+    let mut previous = Duration::ZERO;
 
-    while let Ok(Some(notification)) = link.next(Duration::ZERO).await {
-        seen.push((
-            short(&notification.characteristic),
-            notification.value.clone(),
-        ));
-        for reading in decoder.push(notification.characteristic, &notification.value) {
-            match reading {
-                Reading::Decoded {
-                    snapshot,
-                    inferred,
-                    checked,
-                } => {
-                    if options.raw {
-                        report::frame(
-                            notification.at,
-                            &notification.characteristic,
-                            &notification.value,
-                            checked,
-                        );
-                    }
-                    if !snapshot.is_empty() {
-                        report::snapshot(&snapshot, inferred, notification.at);
-                    }
-                }
-                Reading::Unknown {
-                    characteristic,
-                    bytes,
-                    checked,
-                } => {
-                    if options.raw || decoder.profile().is_blank() {
-                        report::frame(notification.at, &characteristic, &bytes, checked);
-                    }
-                }
-            }
+    for event in capture
+        .events
+        .iter()
+        .filter(|event| event.direction == Direction::FromDevice)
+    {
+        if live {
+            tokio::time::sleep(event.at.saturating_sub(previous)).await;
         }
-        if !learned && options.learn_after > 0 && seen.len() >= options.learn_after {
-            learned = true;
-            if let Some(profile) = learn(&seen, decoder.profile().clone()) {
-                decoder.adopt(profile);
+        previous = event.at;
+
+        for frame in reassembler.push(&event.bytes) {
+            frames += 1;
+            let checked = ovonic::checksum_ok(&frame);
+            if options.raw {
+                report::frame(event.at, &event.characteristic, &frame, Some(checked));
+            }
+            if !checked {
+                bad += 1;
+                continue;
+            }
+            if let Some(info) = ovonic::parse_system_info(&frame) {
+                balance_ports = usize::from(info.balance_ports).clamp(1, telemetry::MAX_CELLS);
+                report::system_info(&info);
+                continue;
+            }
+            if let Some(channel) = ovonic::parse_status(&frame, balance_ports) {
+                readings += 1;
+                report::reading(&channel, ovonic::parse_input(&frame), event.at);
             }
         }
     }
 
     println!();
-    println!("Replayed {} event(s).", seen.len());
+    println!("{frames} frame(s), {readings} reading(s), {bad} with a bad checksum.");
+    if reassembler.discarded() > 0 {
+        println!(
+            "{} byte(s) were outside any frame.",
+            reassembler.discarded()
+        );
+    }
     Ok(())
 }
 

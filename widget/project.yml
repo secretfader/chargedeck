@@ -10,7 +10,9 @@ settings:
     DEVELOPMENT_TEAM: 9V73723QAP
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.1.0"
+    # Overridden by the Makefile from Cargo.toml, so there is one version
+    # number for the whole project rather than three that drift.
+    MARKETING_VERSION: "0.0.0"
     CURRENT_PROJECT_VERSION: "1"
     ENABLE_HARDENED_RUNTIME: YES
 
@@ -42,6 +44,11 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: Chargedeck
+        # Written through from MARKETING_VERSION, which the Makefile sets
+        # from Cargo.toml. A target with its own Info.plist does not pick the
+        # build setting up on its own, and silently shipped 1.0 instead.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSBluetoothAlwaysUsageDescription: Chargedeck reads your charger's status over Bluetooth.
         # A menu bar utility has no business in the Dock or the app switcher.
         # This has to be a real Info.plist key: the INFOPLIST_KEY_ build
@@ -93,5 +100,7 @@ targets:
       path: Widget/Info.plist
       properties:
         CFBundleDisplayName: Charger
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension

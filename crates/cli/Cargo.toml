@@ -3,6 +3,7 @@ name = "chargedeck-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+repository.workspace = true
 publish.workspace = true
 description = "Track an Ovonic X1 Ultra over Bluetooth from the command line"
 

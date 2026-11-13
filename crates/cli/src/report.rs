@@ -12,7 +12,7 @@
 use chargedeck_ble::{hex, short, Characteristic, Survey};
 use chargedeck_x1::analyze::{Analysis, Behaviour, CellBlock};
 use chargedeck_x1::frame::{ChecksumGuess, FramingGuess};
-use chargedeck_x1::telemetry::{Channel, Snapshot};
+use chargedeck_x1::telemetry::Channel;
 
 /// Print what a scan found.
 pub fn survey(survey: &Survey, all: bool) {
@@ -133,65 +133,6 @@ pub fn gatt(characteristics: &[Characteristic]) {
     }
     if !writable.is_empty() {
         println!("Commands would go to: {}", writable.join(" "));
-    }
-}
-
-/// Print one decoded snapshot as a block.
-pub fn snapshot(snapshot: &Snapshot, inferred: bool, at: std::time::Duration) {
-    let caveat = if inferred {
-        "  (guessed field map)"
-    } else {
-        ""
-    };
-    println!("[{:>8.3}]{caveat}", at.as_secs_f64());
-    for channel in &snapshot.channels {
-        if channel.is_empty() {
-            continue;
-        }
-        println!("{}", channel_line(channel));
-        if !channel.cells_mv.is_empty() {
-            let cells: Vec<String> = channel
-                .cells_mv
-                .iter()
-                .map(|millivolts| format!("{:.3}", *millivolts as f64 / 1000.0))
-                .collect();
-            println!(
-                "    cells {}  spread {}",
-                cells.join(" "),
-                channel
-                    .cell_spread_mv()
-                    .map_or_else(|| "?".to_string(), |spread| format!("{spread} mV"))
-            );
-        }
-        if let (Some(volts), Some(amps)) = (channel.target_mv, channel.target_ma) {
-            println!(
-                "    target {:.2} V at {:.1} A",
-                volts as f64 / 1000.0,
-                amps as f64 / 1000.0
-            );
-        }
-        if let Some((set, measured)) = channel.cell_count_mismatch() {
-            // Loud on purpose. A pack with more cells than the program expects
-            // is the one thing on this screen that can start a fire.
-            println!("    WARNING: set to {set}S but {measured} cells are connected");
-        }
-        if !channel.resistance_mohm.is_empty() {
-            let resistances: Vec<String> = channel
-                .resistance_mohm
-                .iter()
-                .map(|milliohms| format!("{milliohms}"))
-                .collect();
-            println!("    resistance {} mOhm", resistances.join(" "));
-        }
-    }
-    if let Some(input) = snapshot.input_mv {
-        println!("    input {:.2} V", input as f64 / 1000.0);
-    }
-    if let Some(internal) = snapshot.internal_dc {
-        println!("    internal {:.1} C", f64::from(internal) / 10.0);
-    }
-    for (label, value) in &snapshot.unexplained {
-        println!("    unexplained {label} = {value}");
     }
 }
 
