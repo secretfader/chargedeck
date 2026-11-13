@@ -3,6 +3,12 @@
 # The version lives in Cargo.toml and nowhere else. The app picks it up from
 # here, so there is one number to change for a release rather than three that
 # drift apart.
+# bash, for `set -o pipefail`. Without it a build piped into a filter reports
+# the exit status of the filter, so a failed build looks like a clean one and
+# the install step ships whatever was built last time.
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+
 VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 APP     := widget/build/Build/Products/Release/Chargedeck.app
 CONFIG  ?= Release
@@ -46,7 +52,8 @@ app: cli  ## Build Chargedeck.app, the menu bar app and widget
 		-derivedDataPath build \
 		-allowProvisioningUpdates \
 		MARKETING_VERSION=$(VERSION) \
-		build | grep -E 'error:|warning:|\*\* BUILD' || true
+		build | grep -E 'error:|warning:|\*\* BUILD' \
+		|| { echo "xcodebuild failed; the lines above are the reason"; exit 1; }
 	@echo "built widget/build/Build/Products/$(CONFIG)/Chargedeck.app"
 
 .PHONY: install
