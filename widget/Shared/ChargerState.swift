@@ -63,6 +63,27 @@ struct ChargerState: Codable {
         var targetMa: Int?
         var busy: Bool
 
+        /// Which pack the record believes is on this channel.
+        ///
+        /// A belief, not a measurement. The charger reports no serial number
+        /// and nothing that separates one 6S pack from another, so this comes
+        /// from matching chemistry and cell count against packs already seen.
+        var pack: String?
+        /// What the owner calls that pack.
+        var packName: String?
+        /// The run in progress, as the record identifies it.
+        var session: String?
+        /// Seconds left, where past charges or the climb rate allow a guess.
+        var etaS: Int?
+        /// Where that guess came from, in words, as in `from 9 past charges`.
+        var etaBasis: String?
+        /// Whether the estimate rests on runs that actually happened.
+        ///
+        /// Shown differently from one extrapolated out of thin air, because
+        /// the two deserve different amounts of trust and a display that
+        /// renders them identically is quietly lying about one of them.
+        var etaMeasured: Bool?
+
         var id: Int { index }
 
         enum CodingKeys: String, CodingKey {
@@ -80,6 +101,12 @@ struct ChargerState: Codable {
             case resistanceTenthsMohm = "resistance_tenths_mohm"
             case targetMv = "target_mv"
             case targetMa = "target_ma"
+            case pack
+            case packName = "pack_name"
+            case session
+            case etaS = "eta_s"
+            case etaBasis = "eta_basis"
+            case etaMeasured = "eta_measured"
         }
     }
 }
@@ -141,6 +168,27 @@ extension ChargerState.Channel {
     var fraction: Double? {
         socPercent.map { min(max(Double($0) / 100, 0), 1) }
     }
+
+    /// Time remaining, short enough for a widget, as in `26m` or `1h05`.
+    ///
+    /// Rounded up to the minute. A charger estimate accurate to the second
+    /// would be claiming a precision that nothing behind it has.
+    var remaining: String? {
+        guard let etaS, etaS > 0 else { return nil }
+        let minutes = (etaS + 59) / 60
+        if minutes < 60 { return "\(minutes)m" }
+        return String(format: "%dh%02d", minutes / 60, minutes % 60)
+    }
+
+    /// Time remaining, spelled out for a menu, as in `about 26 min left`.
+    var remainingPhrase: String? {
+        guard let etaS, etaS > 0 else { return nil }
+        let minutes = (etaS + 59) / 60
+        let span = minutes < 60
+            ? "\(minutes) min"
+            : String(format: "%d h %02d min", minutes / 60, minutes % 60)
+        return "about \(span) left"
+    }
 }
 
 /// Where the agent and the widget meet.
@@ -190,9 +238,25 @@ enum SharedStore {
         displayName ?? state?.name ?? "Charger"
     }
 
+    /// Where the agent writes the figures computed from past runs.
+    static var metricsURL: URL? {
+        containerURL?.appendingPathComponent("metrics.json")
+    }
+
+    /// Where the runs themselves are kept.
+    static var historyURL: URL? {
+        containerURL?.appendingPathComponent("history")
+    }
+
     /// Read the last reading, if there is one.
     static func load() -> ChargerState? {
         guard let stateURL, let data = try? Data(contentsOf: stateURL) else { return nil }
         return try? JSONDecoder().decode(ChargerState.self, from: data)
+    }
+
+    /// Read the computed health figures, if the agent has written any.
+    static func loadHealth() -> BatteryHealth? {
+        guard let metricsURL, let data = try? Data(contentsOf: metricsURL) else { return nil }
+        return try? JSONDecoder().decode(BatteryHealth.self, from: data)
     }
 }

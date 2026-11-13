@@ -173,6 +173,17 @@ struct ChannelPanel: View {
                 Text(channel.label)
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(.primary)
+                // Which pack, where the record has worked it out. A charger
+                // with two sockets and a shelf of identical batteries is much
+                // easier to read when the panel says Tattu 1050 than when it
+                // says 6S.
+                if let pack = channel.packName, !pack.isEmpty {
+                    Text(pack)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
                 Spacer(minLength: 0)
                 StatusPill(activity: channel.activity)
             }
@@ -197,13 +208,22 @@ struct ChannelPanel: View {
                 Spacer(minLength: 0)
             }
 
-            // Always the same three slots, in the same order, whether or not
+            // Always the same four slots, in the same order, whether or not
             // the channel has anything to put in them. A row that appears and
             // disappears moves everything under it.
             HStack(spacing: 0) {
                 MicroStat(label: "CELLS", value: channel.cells > 0 ? "\(channel.cells)S" : "--")
                 MicroStat(label: "SPREAD", value: channel.spreadMv.map { "\($0)mV" } ?? "--")
                 MicroStat(label: "TIME", value: channel.clock ?? "--")
+                // Time remaining, which is the one number a person standing
+                // over a charger actually wants. Marked with a tilde because
+                // it is an estimate, and dimmed when it rests on nothing but
+                // the current climb rate rather than on past charges.
+                MicroStat(
+                    label: "LEFT",
+                    value: channel.remaining.map { "~\($0)" } ?? "--",
+                    dimmed: channel.etaMeasured != true
+                )
             }
         }
     }
@@ -213,6 +233,8 @@ struct ChannelPanel: View {
 struct MicroStat: View {
     let label: String
     let value: String
+    /// For a value that is a guess rather than a reading.
+    var dimmed = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -221,9 +243,9 @@ struct MicroStat: View {
                 .foregroundStyle(.tertiary)
             Text(value)
                 .font(.system(size: 11, weight: .medium, design: .rounded))
-                .foregroundStyle(.primary)
+                .foregroundStyle(dimmed ? AnyShapeStyle(.secondary) : AnyShapeStyle(.primary))
                 .lineLimit(1)
-                .minimumScaleFactor(0.7)
+                .minimumScaleFactor(0.65)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

@@ -22,6 +22,8 @@ final class AgentController: ObservableObject {
     @Published private(set) var running = false
     @Published private(set) var lastLine = ""
     @Published var state: ChargerState?
+    /// What the record says about the packs, as of the last time it was read.
+    @Published var health: BatteryHealth?
 
     /// Where the agent binary is. Bundled by default.
     @Published var binaryPath: String {
@@ -77,6 +79,7 @@ final class AgentController: ObservableObject {
         autoStart = defaults.object(forKey: "autoStart") as? Bool ?? true
         connectMode = defaults.string(forKey: "connectMode") ?? "auto"
         state = SharedStore.load()
+        health = SharedStore.loadHealth()
         watch()
         pollState()
         if autoStart { start() }
@@ -244,6 +247,57 @@ final class AgentController: ObservableObject {
         state = SharedStore.load()
     }
 
+    /// Re-read the computed health figures.
+    ///
+    /// Kept apart from [`reload`] because the two change at very different
+    /// rates. The reading moves every minute; the figures only move when a
+    /// run ends, which is a few times a day at most.
+    func reloadHealth() {
+        health = SharedStore.loadHealth()
+    }
+
+    /// Run a chargedeck subcommand that edits the record, and reload.
+    ///
+    /// The app does not write the record itself. One process owning those
+    /// files keeps the append only scheme honest, and the agent binary is
+    /// already bundled, so asking it to make the change is both simpler and
+    /// safer than teaching this side the format.
+    @discardableResult
+    func runTool(_ arguments: [String]) -> Bool {
+        guard !binaryPath.isEmpty, let stateURL = SharedStore.stateURL else { return false }
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: binaryPath)
+        task.arguments = arguments + ["--out", stateURL.path]
+
+        let pipe = Pipe()
+        task.standardOutput = pipe
+        task.standardError = pipe
+        do {
+            try task.run()
+            task.waitUntilExit()
+            let text = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !text.isEmpty { lastLine = text }
+            reloadHealth()
+            return task.terminationStatus == 0
+        } catch {
+            lastLine = "could not run chargedeck: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    /// Call a pack something else.
+    func renamePack(_ id: String, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespaces)
+        guard !trimmed.isEmpty else { return }
+        runTool(["pack", "name", id, trimmed])
+    }
+
+    /// Record what the label on a pack says it holds.
+    func ratePack(_ id: String, mah: Int) {
+        runTool(["pack", "rate", id, String(max(0, mah))])
+    }
+
     /// Watch the shared file and push the widget forward when it changes.
     ///
     /// Without this the widget would only update on its own timeline, which
@@ -363,6 +417,13 @@ struct ChannelRow: View {
             HStack(spacing: 6) {
                 Text(channel.label)
                     .font(.callout.weight(.semibold))
+                if let pack = channel.packName, !pack.isEmpty {
+                    Text(pack)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
                 StatusPill(activity: channel.activity)
                 Spacer(minLength: 0)
                 Text(channel.socPercent.map { "\($0)%" } ?? "--")
@@ -375,6 +436,17 @@ struct ChannelRow: View {
             Text("spread \(spread), \(channel.clock ?? "--")")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.tertiary)
+            // The estimate, with where it came from attached. "Twenty six
+            // minutes, from nine past charges" and "twenty six minutes, from
+            // the climb rate" deserve different amounts of trust, and a line
+            // that showed them identically would be quietly misleading.
+            if let left = channel.remainingPhrase {
+                Text(channel.etaBasis.map { "\(left), \($0)" } ?? left)
+                    .font(.caption)
+                    .foregroundStyle(channel.etaMeasured == true ? .secondary : .tertiary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
         }
     }
 }
@@ -439,6 +511,10 @@ struct MenuContent: View {
                 Button("Quit") { NSApplication.shared.terminate(nil) }
                     .controlSize(.small)
                 Spacer()
+                Button("Battery health") {
+                    (NSApp.delegate as? AppDelegate)?.showHealth()
+                }
+                .controlSize(.small)
                 if !alwaysShowSettings {
                     Button("Open window") {
                         (NSApp.delegate as? AppDelegate)?.showSettings()
