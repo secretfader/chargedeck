@@ -1,0 +1,869 @@
+//! The record on disk, and the one place in this crate that touches a file.
+//!
+//! # Why append only
+//!
+//! The agent is a long running process holding a Bluetooth link, and it will
+//! be killed in the middle of a charge: by a reboot, by a crash, by somebody
+//! closing a laptop. A store that rewrites a whole file on every update has a
+//! window in which that kill loses everything. Appending one line per change
+//! has no such window. The worst a kill can do is leave a half written last
+//! line, which is thrown away on the next read, costing one update rather
+//! than the file.
+//!
+//! The cost is that a session appears several times: once when it starts,
+//! once or twice while it runs, once when it ends. Reading folds them by
+//! identifier and keeps the last, so the newest line wins and the older ones
+//! are harmless. [`Ledger::compact`] removes them when it suits.
+//!
+//! # Why the files are JSON lines
+//!
+//! Because the thing being stored is a few thousand small records that a
+//! person may one day want to read, grep or hand to something else. A real
+//! database would be a better answer at a thousand times this volume and a
+//! worse answer here, where it would mean a C dependency, a schema migration
+//! story, and a file nobody can open.
+
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+
+use crate::eta::{self, Eta};
+use crate::metrics::Rollup;
+use crate::pack::{Pack, PackBook};
+use crate::reading::{Kind, Reading};
+use crate::session::{Change, Phase, Recorder, Session};
+
+/// How often a run in progress is written down.
+///
+/// Only insurance against the process dying: the live answer is held in
+/// memory and read from there. Two minutes costs almost nothing and bounds
+/// what a crash can lose to the same.
+const CHECKPOINT_EVERY_S: i64 = 120;
+
+/// What went wrong with the record.
+#[derive(Debug)]
+pub enum Error {
+    /// A file could not be read.
+    Read {
+        /// Which file.
+        path: PathBuf,
+        /// Why.
+        cause: std::io::Error,
+    },
+    /// A file could not be written.
+    Write {
+        /// Which file.
+        path: PathBuf,
+        /// Why.
+        cause: std::io::Error,
+    },
+    /// A record could not be turned into JSON.
+    Encode {
+        /// Why.
+        cause: serde_json::Error,
+    },
+    /// Something was asked about a pack that is not on file.
+    NoSuchPack {
+        /// Which one.
+        id: String,
+    },
+    /// Something was asked about a session that is not on file.
+    NoSuchSession {
+        /// Which one.
+        id: String,
+    },
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Read { path, cause } => write!(f, "could not read {}: {cause}", path.display()),
+            Error::Write { path, cause } => {
+                write!(f, "could not write {}: {cause}", path.display())
+            }
+            Error::Encode { cause } => write!(f, "could not encode a record: {cause}"),
+            Error::NoSuchPack { id } => write!(f, "no pack called {id}"),
+            Error::NoSuchSession { id } => write!(f, "no session called {id}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// What a compaction did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Compacted {
+    /// Lines in the session file before.
+    pub lines_before: usize,
+    /// Lines after.
+    pub lines_after: usize,
+    /// Sessions whose minute by minute trace was dropped.
+    pub traces_pruned: usize,
+}
+
+/// Every pack and every run, on disk and in memory.
+#[derive(Debug)]
+pub struct Ledger {
+    root: PathBuf,
+    book: PackBook,
+    recorder: Recorder,
+    sessions: BTreeMap<String, Session>,
+    /// When each run in progress was last written down.
+    checkpointed: BTreeMap<String, i64>,
+    /// Lines that could not be read, kept so somebody can be told.
+    warnings: Vec<String>,
+    /// How many lines the session file held when it was read.
+    lines_read: usize,
+}
+
+impl Ledger {
+    /// Open the record in a directory, creating it if it is not there.
+    ///
+    /// Runs left open by a previous process are handed back to the recorder
+    /// rather than written off, so a restart in the middle of a charge
+    /// continues the same session instead of starting a second one.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, Error> {
+        let root = root.as_ref().to_path_buf();
+        std::fs::create_dir_all(&root).map_err(|cause| Error::Write {
+            path: root.clone(),
+            cause,
+        })?;
+
+        let mut warnings = Vec::new();
+        let packs: Vec<Pack> = read_lines(&root.join("packs.jsonl"), &mut warnings)?;
+        let (sessions, lines_read): (Vec<Session>, usize) =
+            read_lines_counted(&root.join("sessions.jsonl"), &mut warnings)?;
+
+        let mut book = PackBook::new();
+        for pack in packs {
+            book.put(pack);
+        }
+        let mut held: BTreeMap<String, Session> = BTreeMap::new();
+        for session in sessions {
+            held.insert(session.id.clone(), session);
+        }
+        let open: Vec<Session> = held
+            .values()
+            .filter(|session| session.ended.is_none())
+            .cloned()
+            .collect();
+
+        Ok(Ledger {
+            root,
+            book,
+            recorder: Recorder::resuming(open),
+            sessions: held,
+            checkpointed: BTreeMap::new(),
+            warnings,
+            lines_read,
+        })
+    }
+
+    /// Lines that could not be read when the record was opened.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    /// Take in one reading and write down whatever it changed.
+    pub fn observe(&mut self, reading: &Reading) -> Result<Vec<Change>, Error> {
+        let changes = self.recorder.observe(reading);
+        self.settle(changes)
+    }
+
+    /// Close runs nothing has been heard from.
+    pub fn tick(&mut self, now: i64) -> Result<Vec<Change>, Error> {
+        let changes = self.recorder.tick(now);
+        self.settle(changes)
+    }
+
+    /// Give each change a pack, remember it, and put it on disk where due.
+    fn settle(&mut self, changes: Vec<Change>) -> Result<Vec<Change>, Error> {
+        let mut settled = Vec::with_capacity(changes.len());
+        for mut change in changes {
+            if change.session.pack.is_none() && change.session.fingerprint.is_real() {
+                if let Some((id, fresh)) = self
+                    .book
+                    .assign(&change.session.fingerprint, change.session.started)
+                {
+                    change.session.pack = Some(id.clone());
+                    // The recorder holds its own copy of a run in progress,
+                    // and it is the one that will be closed later.
+                    self.recorder.set_pack(change.session.channel, id.clone());
+                    if fresh {
+                        self.write_pack(&id)?;
+                    }
+                }
+            }
+
+            let due = match change.phase {
+                Phase::Opened | Phase::Closed => true,
+                Phase::Running => self
+                    .checkpointed
+                    .get(&change.session.id)
+                    .is_none_or(|at| change.session.updated - at >= CHECKPOINT_EVERY_S),
+            };
+            if due {
+                self.append("sessions.jsonl", &change.session)?;
+                self.checkpointed
+                    .insert(change.session.id.clone(), change.session.updated);
+            }
+            if change.phase == Phase::Closed {
+                self.checkpointed.remove(&change.session.id);
+                // The pack's last sighting moved, which is what decides where
+                // the next unlabelled run of this shape goes.
+                if let Some(id) = change.session.pack.clone() {
+                    if let Some(pack) = self.book.get_mut(&id) {
+                        pack.last_seen = pack.last_seen.max(change.session.updated);
+                    }
+                    self.write_pack(&id)?;
+                }
+            }
+
+            self.sessions
+                .insert(change.session.id.clone(), change.session.clone());
+            settled.push(change);
+        }
+        Ok(settled)
+    }
+
+    /// Every run on file, newest first.
+    pub fn sessions(&self) -> Vec<&Session> {
+        let mut all: Vec<&Session> = self.sessions.values().collect();
+        all.sort_by_key(|session| std::cmp::Reverse(session.started));
+        all
+    }
+
+    /// One run by identifier.
+    pub fn session(&self, id: &str) -> Option<&Session> {
+        self.sessions.get(id)
+    }
+
+    /// Every run belonging to a pack.
+    pub fn sessions_for(&self, pack: &str) -> Vec<&Session> {
+        self.sessions()
+            .into_iter()
+            .filter(|session| session.pack.as_deref() == Some(pack))
+            .collect()
+    }
+
+    /// The packs on file.
+    pub fn packs(&self) -> &PackBook {
+        &self.book
+    }
+
+    /// The run in progress on a channel.
+    pub fn in_progress(&self, channel: u8) -> Option<&Session> {
+        self.recorder.on_channel(channel)
+    }
+
+    /// Every pack and every number computed from its runs.
+    pub fn rollup(&self) -> Rollup {
+        let sessions: Vec<Session> = self.sessions.values().cloned().collect();
+        Rollup::build(&self.book, &sessions)
+    }
+
+    /// How much longer the run on a channel has, if anything can be said.
+    pub fn eta(&self, channel: u8, live: &Reading) -> Option<Eta> {
+        let open = self.recorder.on_channel(channel)?;
+        let pack = open.pack.clone();
+        let past: Vec<Session> = match &pack {
+            Some(id) => self
+                .sessions
+                .values()
+                .filter(|session| session.pack.as_deref() == Some(id.as_str()))
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        };
+        eta::estimate(open, live, &past, self.capacity_of(pack.as_deref()))
+    }
+
+    /// What a pack is believed to hold, in milliamp hours.
+    fn capacity_of(&self, pack: Option<&str>) -> Option<u32> {
+        let id = pack?;
+        let known = self.book.get(id)?;
+        if let Some(rated) = known.rated_mah {
+            return Some(rated);
+        }
+        let measured: Vec<u32> = self
+            .sessions
+            .values()
+            .filter(|session| session.pack.as_deref() == Some(id))
+            .filter(|session| session.kind == Kind::Charge)
+            .filter_map(|session| session.measured_capacity_mah())
+            .collect();
+        crate::metrics::median(&measured)
+    }
+
+    /// Rename a pack.
+    pub fn rename(&mut self, id: &str, name: &str) -> Result<(), Error> {
+        self.change_pack(id, |pack| pack.name = name.trim().to_string())
+    }
+
+    /// Record what the label on a pack says it holds.
+    pub fn set_rated(&mut self, id: &str, mah: Option<u32>) -> Result<(), Error> {
+        self.change_pack(id, |pack| pack.rated_mah = mah.filter(|mah| *mah > 0))
+    }
+
+    /// Take a pack out of service, or put it back.
+    pub fn retire(&mut self, id: &str, retired: bool) -> Result<(), Error> {
+        self.change_pack(id, |pack| pack.retired = retired)
+    }
+
+    /// Move a run to a different pack.
+    ///
+    /// The point of this is the case the automatic rule cannot get right: two
+    /// identical packs charged alternately both look the same on the wire, so
+    /// every run lands on whichever was used last and one pack collects
+    /// everything. Correcting it afterwards is the only honest fix available.
+    pub fn reassign(&mut self, session: &str, pack: &str) -> Result<(), Error> {
+        if self.book.get(pack).is_none() {
+            return Err(Error::NoSuchPack {
+                id: pack.to_string(),
+            });
+        }
+        let Some(held) = self.sessions.get_mut(session) else {
+            return Err(Error::NoSuchSession {
+                id: session.to_string(),
+            });
+        };
+        held.pack = Some(pack.to_string());
+        let copy = held.clone();
+        self.append("sessions.jsonl", &copy)
+    }
+
+    /// Add a pack by hand, so an identical twin can be told apart.
+    pub fn add_pack(
+        &mut self,
+        name: &str,
+        fingerprint: crate::Fingerprint,
+        at: i64,
+    ) -> Result<String, Error> {
+        if !fingerprint.is_real() {
+            return Err(Error::NoSuchPack {
+                id: "a pack needs a cell count".to_string(),
+            });
+        }
+        // Always a new identifier, never a match. This exists precisely for
+        // the twin that the matching rule cannot see.
+        let id = self.book.free_id(&fingerprint);
+        let mut pack = Pack::new(id.clone(), fingerprint, at);
+        if !name.trim().is_empty() {
+            pack.name = name.trim().to_string();
+        }
+        self.book.put(pack);
+        self.write_pack(&id)?;
+        Ok(id)
+    }
+
+    /// Change a pack and write it down.
+    fn change_pack(&mut self, id: &str, change: impl FnOnce(&mut Pack)) -> Result<(), Error> {
+        let Some(pack) = self.book.get_mut(id) else {
+            return Err(Error::NoSuchPack { id: id.to_string() });
+        };
+        change(pack);
+        self.write_pack(id)
+    }
+
+    /// Append a pack's current state.
+    fn write_pack(&mut self, id: &str) -> Result<(), Error> {
+        let Some(pack) = self.book.get(id).cloned() else {
+            return Err(Error::NoSuchPack { id: id.to_string() });
+        };
+        self.append("packs.jsonl", &pack)
+    }
+
+    /// Rewrite both files with one line per record.
+    ///
+    /// Optionally drops the minute by minute trace from runs older than a
+    /// given age. The trace is what makes a past charge drawable and it is
+    /// the bulk of the file; the totals and the curve survive, so the health
+    /// figures and the time estimates are unaffected.
+    pub fn compact(&mut self, drop_traces_before: Option<i64>) -> Result<Compacted, Error> {
+        let mut traces_pruned = 0;
+        if let Some(cutoff) = drop_traces_before {
+            for session in self.sessions.values_mut() {
+                if session.started < cutoff && !session.trace.is_empty() {
+                    session.trace.clear();
+                    traces_pruned += 1;
+                }
+            }
+        }
+
+        let mut sessions: Vec<&Session> = self.sessions.values().collect();
+        sessions.sort_by_key(|session| session.started);
+        let lines_after = sessions.len();
+        self.rewrite("sessions.jsonl", &sessions)?;
+        self.rewrite("packs.jsonl", &self.book.all().iter().collect::<Vec<_>>())?;
+
+        let before = self.lines_read.max(lines_after);
+        self.lines_read = lines_after;
+        Ok(Compacted {
+            lines_before: before,
+            lines_after,
+            traces_pruned,
+        })
+    }
+
+    /// Add one line to a file.
+    fn append(&self, name: &str, record: &impl serde::Serialize) -> Result<(), Error> {
+        let path = self.root.join(name);
+        let line = serde_json::to_string(record).map_err(|cause| Error::Encode { cause })?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|cause| Error::Write {
+                path: path.clone(),
+                cause,
+            })?;
+        writeln!(file, "{line}").map_err(|cause| Error::Write { path, cause })
+    }
+
+    /// Replace a file, through a temporary so a kill cannot truncate it.
+    fn rewrite(&self, name: &str, records: &[&impl serde::Serialize]) -> Result<(), Error> {
+        let path = self.root.join(name);
+        let temporary = path.with_extension("jsonl.new");
+        let mut body = String::new();
+        for record in records {
+            let line = serde_json::to_string(record).map_err(|cause| Error::Encode { cause })?;
+            body.push_str(&line);
+            body.push('\n');
+        }
+        std::fs::write(&temporary, body).map_err(|cause| Error::Write {
+            path: temporary.clone(),
+            cause,
+        })?;
+        std::fs::rename(&temporary, &path).map_err(|cause| Error::Write { path, cause })
+    }
+}
+
+/// Read a file of JSON lines, skipping any that cannot be read.
+///
+/// A line that will not parse is almost always the last one, left half
+/// written by a process that was killed mid append. Skipping it costs one
+/// update. Refusing to start would cost the whole record, which is the worse
+/// failure by a wide margin, so the line is noted and the rest is used.
+fn read_lines<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<T>, Error> {
+    Ok(read_lines_counted(path, warnings)?.0)
+}
+
+/// As [`read_lines`], and how many lines the file held.
+fn read_lines_counted<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<T>, usize), Error> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(cause) if cause.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), 0)),
+        Err(cause) => {
+            return Err(Error::Read {
+                path: path.to_path_buf(),
+                cause,
+            })
+        }
+    };
+
+    let mut records = Vec::new();
+    let mut lines = 0;
+    for (number, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|cause| Error::Read {
+            path: path.to_path_buf(),
+            cause,
+        })?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        lines += 1;
+        match serde_json::from_str(&line) {
+            Ok(record) => records.push(record),
+            Err(cause) => warnings.push(format!(
+                "{}: line {} could not be read and was skipped ({cause})",
+                path.display(),
+                number + 1
+            )),
+        }
+    }
+    Ok((records, lines))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reading::RunState;
+
+    /// A directory of its own per test, cleaned up at the end.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("chargedeck-ledger-{}-{name}", std::process::id()));
+            std::fs::remove_dir_all(&path).ok();
+            Scratch(path)
+        }
+
+        fn open(&self) -> Ledger {
+            Ledger::open(&self.0).expect("the record would not open")
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.0.join(name)).unwrap_or_default()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    fn charging(at: i64, elapsed: u32, soc: u8, mah: u32) -> Reading {
+        Reading {
+            at,
+            channel: 1,
+            state: RunState::Charging,
+            chemistry: "LiHV".to_string(),
+            set_cells: Some(6),
+            cells: 6,
+            pack_mv: Some(22_000 + u32::from(soc) * 32),
+            current_ma: Some(2_000),
+            charge_mah: Some(mah),
+            elapsed_s: Some(elapsed),
+            soc_percent: Some(soc),
+            temp_dc: Some(250),
+            spread_mv: Some(12),
+            resistance_tenths_mohm: vec![95, 98, 91, 99, 94, 96],
+            target_ma: Some(2_000),
+            target_mv: Some(25_200),
+        }
+    }
+
+    /// A whole charge from twenty per cent to full, a reading a minute.
+    fn charge_into(ledger: &mut Ledger, start: i64) {
+        for step in 0..=40u32 {
+            let soc = (20 + u8::try_from(step * 2).unwrap()).min(100);
+            ledger
+                .observe(&charging(
+                    start + i64::from(step) * 60,
+                    step * 60,
+                    soc,
+                    step * 25,
+                ))
+                .unwrap();
+        }
+        let mut done = charging(start + 2_460, 2_460, 100, 1_000);
+        done.state = RunState::Done;
+        ledger.observe(&done).unwrap();
+    }
+
+    #[test]
+    fn a_charge_is_written_down_and_comes_back_after_a_restart() {
+        let scratch = Scratch::new("restart");
+        {
+            let mut ledger = scratch.open();
+            charge_into(&mut ledger, 1_000);
+        }
+
+        // A new process, reading only what is on disk.
+        let ledger = scratch.open();
+        assert!(ledger.warnings().is_empty());
+        let sessions = ledger.sessions();
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].complete);
+        assert_eq!(sessions[0].charge_mah, Some(1_000));
+        assert_eq!(sessions[0].pack.as_deref(), Some("lihv-6s"));
+        assert_eq!(ledger.packs().all().len(), 1);
+        assert_eq!(ledger.packs().get("lihv-6s").unwrap().name, "6S LiHV");
+    }
+
+    #[test]
+    fn a_run_interrupted_by_the_process_dying_continues_as_one_session() {
+        let scratch = Scratch::new("crash");
+        let id = {
+            let mut ledger = scratch.open();
+            for step in 0..15u32 {
+                ledger
+                    .observe(&charging(
+                        1_000 + i64::from(step) * 60,
+                        step * 60,
+                        20 + u8::try_from(step * 2).unwrap(),
+                        step * 25,
+                    ))
+                    .unwrap();
+            }
+            ledger.in_progress(1).unwrap().id.clone()
+        };
+
+        // Killed here. Whatever was checkpointed is all there is.
+        let mut ledger = scratch.open();
+        assert_eq!(
+            ledger.in_progress(1).map(|s| s.id.clone()),
+            Some(id.clone())
+        );
+
+        for step in 15..=40u32 {
+            let soc = (20 + u8::try_from(step * 2).unwrap()).min(100);
+            ledger
+                .observe(&charging(
+                    1_000 + i64::from(step) * 60,
+                    step * 60,
+                    soc,
+                    step * 25,
+                ))
+                .unwrap();
+        }
+        let mut done = charging(1_000 + 2_460, 2_460, 100, 1_000);
+        done.state = RunState::Done;
+        ledger.observe(&done).unwrap();
+
+        let sessions = ledger.sessions();
+        assert_eq!(sessions.len(), 1, "one charge, not two");
+        assert_eq!(sessions[0].id, id);
+        assert!(sessions[0].complete);
+        assert_eq!(sessions[0].start_soc, Some(20));
+    }
+
+    #[test]
+    fn a_half_written_last_line_costs_one_update_rather_than_the_record() {
+        let scratch = Scratch::new("torn");
+        {
+            let mut ledger = scratch.open();
+            charge_into(&mut ledger, 1_000);
+        }
+        // What a process killed mid append leaves behind.
+        let path = scratch.0.join("sessions.jsonl");
+        let mut body = std::fs::read_to_string(&path).unwrap();
+        body.push_str("{\"id\":\"c1-999\",\"pack\":nul");
+        std::fs::write(&path, body).unwrap();
+
+        let ledger = scratch.open();
+        assert_eq!(ledger.warnings().len(), 1);
+        assert!(ledger.warnings()[0].contains("skipped"));
+        assert_eq!(ledger.sessions().len(), 1, "the good records survived");
+        assert!(ledger.sessions()[0].complete);
+    }
+
+    #[test]
+    fn a_run_in_progress_is_checkpointed_but_not_on_every_reading() {
+        let scratch = Scratch::new("checkpoint");
+        let mut ledger = scratch.open();
+        // Twenty minutes of charging, polled every three seconds as holding
+        // the link requires.
+        for step in 0..400u32 {
+            ledger
+                .observe(&charging(
+                    1_000 + i64::from(step) * 3,
+                    step * 3,
+                    20 + u8::try_from(step / 20).unwrap(),
+                    step,
+                ))
+                .unwrap();
+        }
+        let lines = scratch.read("sessions.jsonl").lines().count();
+        // One for the opening, then one every two minutes. Nowhere near 400.
+        assert!(
+            (2..=12).contains(&lines),
+            "{lines} lines is not a checkpoint"
+        );
+    }
+
+    #[test]
+    fn compacting_leaves_one_line_per_record() {
+        let scratch = Scratch::new("compact");
+        let mut ledger = scratch.open();
+        charge_into(&mut ledger, 1_000);
+        charge_into(&mut ledger, 100_000);
+
+        let before = scratch.read("sessions.jsonl").lines().count();
+        assert!(
+            before > 2,
+            "{before} lines, so there is something to compact"
+        );
+
+        let done = ledger.compact(None).unwrap();
+        assert_eq!(done.lines_after, 2);
+        assert_eq!(scratch.read("sessions.jsonl").lines().count(), 2);
+        assert_eq!(scratch.read("packs.jsonl").lines().count(), 1);
+
+        // And it still reads back the same.
+        let reopened = scratch.open();
+        assert_eq!(reopened.sessions().len(), 2);
+        assert!(reopened.sessions().iter().all(|session| session.complete));
+    }
+
+    #[test]
+    fn compacting_can_drop_old_traces_without_losing_the_figures() {
+        let scratch = Scratch::new("prune");
+        let mut ledger = scratch.open();
+        charge_into(&mut ledger, 1_000);
+        charge_into(&mut ledger, 10_000_000);
+
+        let before = ledger.rollup();
+        let done = ledger.compact(Some(5_000_000)).unwrap();
+        assert_eq!(done.traces_pruned, 1);
+
+        let after = scratch.open();
+        let sessions = after.sessions();
+        // Newest first, so the recent one keeps its trace and the old one
+        // does not.
+        assert!(!sessions[0].trace.is_empty());
+        assert!(sessions[1].trace.is_empty());
+        // The curve and the totals are untouched, so nothing downstream moved.
+        assert!(!sessions[1].curve.is_empty());
+        assert_eq!(
+            after.rollup().packs[0].capacity_mah,
+            before.packs[0].capacity_mah
+        );
+        assert_eq!(after.rollup().packs[0].charges, 2);
+    }
+
+    #[test]
+    fn the_estimate_improves_once_the_pack_has_a_history() {
+        let scratch = Scratch::new("eta");
+        let mut ledger = scratch.open();
+
+        // Partway into the first charge there is nothing to go on but the
+        // climb rate.
+        for step in 0..=15u32 {
+            ledger
+                .observe(&charging(
+                    1_000 + i64::from(step) * 60,
+                    step * 60,
+                    20 + u8::try_from(step * 2).unwrap(),
+                    step * 25,
+                ))
+                .unwrap();
+        }
+        let live = charging(1_900, 900, 50, 375);
+        let first = ledger.eta(1, &live).unwrap();
+        assert!(!first.basis.is_measured());
+
+        // Finish it, then start another from the same place.
+        for step in 16..=40u32 {
+            let soc = (20 + u8::try_from(step * 2).unwrap()).min(100);
+            ledger
+                .observe(&charging(
+                    1_000 + i64::from(step) * 60,
+                    step * 60,
+                    soc,
+                    step * 25,
+                ))
+                .unwrap();
+        }
+        let mut done = charging(1_000 + 2_460, 2_460, 100, 1_000);
+        done.state = RunState::Done;
+        ledger.observe(&done).unwrap();
+
+        for step in 0..=15u32 {
+            ledger
+                .observe(&charging(
+                    500_000 + i64::from(step) * 60,
+                    step * 60,
+                    20 + u8::try_from(step * 2).unwrap(),
+                    step * 25,
+                ))
+                .unwrap();
+        }
+        let second = ledger.eta(1, &charging(500_900, 900, 50, 375)).unwrap();
+        assert_eq!(second.basis, crate::eta::Basis::History { charges: 1 });
+        // The first charge took 2460 seconds and was at fifty per cent after
+        // 900, so about twenty six minutes should be left.
+        assert!(
+            (1_400..1_700).contains(&second.seconds),
+            "{} seconds",
+            second.seconds
+        );
+    }
+
+    #[test]
+    fn a_pack_can_be_named_rated_and_kept_across_restarts() {
+        let scratch = Scratch::new("naming");
+        {
+            let mut ledger = scratch.open();
+            charge_into(&mut ledger, 1_000);
+            ledger.rename("lihv-6s", "Tattu 1050").unwrap();
+            ledger.set_rated("lihv-6s", Some(1_050)).unwrap();
+        }
+
+        let ledger = scratch.open();
+        let pack = ledger.packs().get("lihv-6s").unwrap();
+        assert_eq!(pack.name, "Tattu 1050");
+        assert_eq!(pack.rated_mah, Some(1_050));
+        // And the rating is now the yardstick for health.
+        let health = &ledger.rollup().packs[0];
+        assert!(health.health_against_rating);
+        assert_eq!(health.name, "Tattu 1050");
+    }
+
+    #[test]
+    fn a_twin_pack_can_be_added_and_a_run_moved_to_it() {
+        let scratch = Scratch::new("twin");
+        let mut ledger = scratch.open();
+        charge_into(&mut ledger, 1_000);
+        charge_into(&mut ledger, 100_000);
+
+        // Both landed on the one pack, which is what the rule does with two
+        // identical batteries.
+        assert_eq!(ledger.rollup().packs[0].charges, 2);
+
+        let twin = ledger
+            .add_pack(
+                "Tattu number two",
+                crate::Fingerprint::new("LiHV", 6),
+                100_000,
+            )
+            .unwrap();
+        assert_eq!(twin, "lihv-6s-2");
+
+        let second = ledger.sessions()[0].id.clone();
+        ledger.reassign(&second, &twin).unwrap();
+
+        let rollup = ledger.rollup();
+        assert_eq!(rollup.packs.len(), 2);
+        assert_eq!(rollup.pack("lihv-6s").unwrap().charges, 1);
+        assert_eq!(rollup.pack("lihv-6s-2").unwrap().charges, 1);
+        assert_eq!(rollup.pack("lihv-6s-2").unwrap().name, "Tattu number two");
+
+        // And it survives a restart.
+        drop(ledger);
+        assert_eq!(scratch.open().rollup().packs.len(), 2);
+    }
+
+    #[test]
+    fn asking_about_something_that_is_not_there_says_so() {
+        let scratch = Scratch::new("missing");
+        let mut ledger = scratch.open();
+        assert!(matches!(
+            ledger.rename("nothing", "x"),
+            Err(Error::NoSuchPack { .. })
+        ));
+        assert!(matches!(
+            ledger.reassign("nothing", "nowhere"),
+            Err(Error::NoSuchPack { .. })
+        ));
+        charge_into(&mut ledger, 1_000);
+        assert!(matches!(
+            ledger.reassign("nothing", "lihv-6s"),
+            Err(Error::NoSuchSession { .. })
+        ));
+        assert!(ledger.session("nothing").is_none());
+    }
+
+    #[test]
+    fn an_empty_record_answers_everything_without_complaining() {
+        let scratch = Scratch::new("empty");
+        let ledger = scratch.open();
+        assert!(ledger.sessions().is_empty());
+        assert!(ledger.packs().all().is_empty());
+        assert!(ledger.in_progress(1).is_none());
+        assert_eq!(ledger.eta(1, &charging(1_000, 0, 50, 0)), None);
+        let rollup = ledger.rollup();
+        assert_eq!(rollup.sessions, 0);
+        assert!(rollup.packs.is_empty());
+    }
+}

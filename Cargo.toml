@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ble", "crates/x1", "crates/cli"]
+members = ["crates/ble", "crates/x1", "crates/history", "crates/cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -16,6 +16,7 @@ publish = false
 [workspace.dependencies]
 chargedeck-ble = { path = "crates/ble" }
 chargedeck-x1 = { path = "crates/x1" }
+chargedeck-history = { path = "crates/history" }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

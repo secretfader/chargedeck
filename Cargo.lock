@@ -117,9 +117,18 @@ name = "chargedeck-cli"
 version = "0.1.0"
 dependencies = [
  "chargedeck-ble",
+ "chargedeck-history",
  "chargedeck-x1",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "chargedeck-history"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
