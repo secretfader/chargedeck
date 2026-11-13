@@ -42,6 +42,11 @@ chargedeck capture captures/a.txt    # record a session
 chargedeck replay captures/a.txt     # decode one back, no radio needed
 chargedeck analyze captures/a.txt    # work out what unknown bytes mean
 chargedeck poke <hex> --then <hex>   # send raw frames and see the replies
+
+chargedeck packs                     # every pack, its cycles and its health
+chargedeck history                   # the runs on record, newest first
+chargedeck pack rate lihv-6s 1050    # what the label says the pack holds
+chargedeck compact --keep-traces 90  # fold the duplicate lines away
 ```
 
 `replay` and `analyze` need no radio, so decoder work happens against a capture
@@ -88,17 +93,42 @@ chemistry codes, the operating status codes past "idle", and the units on five
 counters that all read zero when nothing's happening. Those are in
 [docs/unknowns.md](docs/unknowns.md).
 
+## The Record
+
+Every run is kept: what went in, how long it took, how far apart the cells
+finished, what the internal resistance was. From that come the things a single
+frame can never say.
+
+```
+$ chargedeck packs
+
+Tattu R-Line 1050  (lihv-6s)
+  6S LiHV, 1050 mAh rated
+  23 charge(s), 18.4 full cycle(s)
+  912 mAh returned on average, typically 41:20
+  holds about 978 mAh (93% of the 1050 mAh rating)
+  14.8 mohm a cell, from 12.1, rising
+```
+
+Capacity is measured rather than assumed: charge put in, divided by the
+fraction of the pack it filled, worked out again on every charge. A cycle is
+charge moved rather than times plugged in, so twenty top ups from 80% count as
+four cycles of wear and not twenty. Time remaining comes from how long past
+charges of the same pack actually took from the same point, which is the only
+way to include the constant voltage tail, and it says which it is doing:
+`from 9 past charges` is not the same claim as `from the climb rate`.
+
+The charger reports no serial number, so which pack is on the clamps is a
+guess from chemistry and cell count, and the guess can be corrected. See
+[docs/history.md](docs/history.md) for the definitions and the file format.
+
 ## The Desktop Widget
 
 A real macOS widget, added from the desktop gallery like Weather or Calendar.
 See [widget/README.md](widget/README.md).
 
 ```sh
-cd widget && xcodegen generate
-xcodebuild -project Chargedeck.xcodeproj -scheme Chargedeck \
-    -configuration Debug -derivedDataPath build -allowProvisioningUpdates build
-cp -R build/Build/Products/Debug/Chargedeck.app /Applications/
-open /Applications/Chargedeck.app
+make install
 ```
 
 A widget can't hold a Bluetooth link, so the work splits three ways: the Rust
@@ -110,6 +140,10 @@ Chargedeck itself lives in the menu bar, no Dock icon and no window: click the
 bolt for the current state and for every setting. The agent disconnects between
 readings on purpose, so your phone app can still reach the charger in the gaps.
 
+The widget shows the glance: state of charge, volts, amps, elapsed, and an
+estimate of what is left. Behind it, Battery Health opens a window with the
+capacity, resistance and balance of a pack plotted over its whole life.
+
 ## How It's Put Together
 
 - **`crates/ble`** is the GATT boundary: connect, list, subscribe, write, wait,
@@ -118,6 +152,9 @@ readings on purpose, so your phone app can still reach the charger in the gaps.
   the protocol, `telemetry` is the output shape, and `frame` and `analyze` are
   the tools that worked the protocol out, kept because the job isn't quite
   finished.
+- **`crates/history`** is sans-IO too, apart from one file. It turns a stream
+  of readings into charge sessions, decides which pack a session belongs to,
+  and reduces months of them to capacity, cycles and a time estimate.
 - **`crates/cli`** is the `chargedeck` binary and everything it prints.
 - **`widget/`** is the menu bar app and the desktop widget.
 
@@ -149,24 +186,36 @@ is becomes a remembered fact inside a week.
 make check
 ```
 
-77 tests, no hardware needed. The ones worth knowing about are pinned to frames
-the charger actually sent, rather than to my reading of the decompiled app, and
-several exist because they caught real bugs: a frame one byte longer than its
-length claimed, a power field read as a current that printed 0.04 A against a 2
-amp charge, and a cell block detector that preferred the misread of a run to the
-run itself.
+150 tests, no hardware needed. The ones worth knowing about are pinned to
+frames the charger actually sent, rather than to my reading of the decompiled
+app, and several exist because they caught real bugs: a frame one byte longer
+than its length claimed, a power field read as a current that printed 0.04 A
+against a 2 amp charge, and a cell block detector that preferred the misread of
+a run to the run itself.
+
+The record has its own set, and they are written as the awkward cases rather
+than as the happy path, because the happy path was never the problem: a link
+that drops mid charge, a process killed and restarted mid charge, a pack pulled
+off and put straight back on, a laptop that slept for six hours in the middle
+of a charge, and a top up too short to say anything about capacity.
 
 ## Next
 
-Put a pack on charge and record it:
+Two captures would close most of what is still open, and both are a few minutes
+at the bench.
+
+A discharge run names the status codes for discharging, storage and balancing,
+and settles what `dischargeCurrent` is counted in (X1-15, X1-16).
+
+The same charge taken twice, once on the AC supply and once on XT60 DC, diffed
+against each other, finds the byte that says which input is in use (X1-19).
+`connectionMethod` has already been ruled out.
 
 ```sh
-cargo run -p chargedeck-cli -- capture captures/07-charging.txt --seconds 900 \
-    --note "4S 1500 LiPo on the left channel, 3A charge"
+chargedeck capture captures/09-discharge.txt --seconds 900 \
+    --note "6S LiHV discharging at 1 A on the left channel"
 ```
 
-That one capture settles everything still open. Cell voltages and per cell
-resistance appear as soon as a pack is connected, the chemistry byte and the
-status byte take values other than zero, and the five counters whose units are
-still a guess start counting against an app display you can read off your
-phone. Watch it live at the same time and the units fall straight out.
+Beyond that the record gets better on its own: every charge measures the pack
+again, and the time estimates stop guessing after the second complete charge of
+each pack.
