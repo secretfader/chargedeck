@@ -231,9 +231,18 @@ async fn settings_exchange(
             .await?
             .channels
             .iter()
+            // Working means a programme is actually running. A channel that
+            // has finished is not working, and refusing to change a setting
+            // because a charge completed would block the exact moment
+            // somebody reaches for the thing that is beeping at them.
             .filter(|channel| {
-                channel.activity != telemetry::Activity::Idle
-                    && channel.activity != telemetry::Activity::Unknown
+                matches!(
+                    channel.activity,
+                    telemetry::Activity::Charging
+                        | telemetry::Activity::Discharging
+                        | telemetry::Activity::Balancing
+                        | telemetry::Activity::Storage
+                )
             })
             .map(|channel| format!("{} is {}", channel.label(), channel.activity))
             .collect();

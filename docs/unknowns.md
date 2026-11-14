@@ -56,6 +56,23 @@ why this wants a real flag rather than a guess.
 
 ## Settled
 
+**X1-22. Why does the charger refuse `0x47`?** It answers
+`A5 20 11 02 47 03 ...`, where the payload byte `03` is a refusal: the
+password reply uses `01` for accepted, so this is the same slot carrying a
+different verdict. The refusal is not about the contents. Writing back the
+exact twenty two bytes the charger had just reported, with nothing changed at
+all, is refused identically, so it is the charger's state and not the payload.
+
+The state at the time was channel A holding a finished charge, reporting
+`done` with the pack still on it, and channel B idle. The vendor app's own
+settings screen sends nothing but `0x46` and `0x47`, with no unlock or mode
+command before either, so there is no missing step to copy.
+
+What would settle it: take the pack off, so both channels read `idle` rather
+than one of them holding a completed task, and try the same write again. If
+that is accepted then `03` means "a channel has a task to clear", and the
+`settings` command should say so rather than reporting a bare refusal.
+
 **X1-20. What is in the `0x46` reply?** All of it, now. Eleven fields in
 twenty two bytes, and `0x47` writes them back. The field map is in
 `protocol.md`; the two traps are that the buzzer counts from one so silent is
