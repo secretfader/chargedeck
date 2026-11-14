@@ -920,7 +920,7 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
         };
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
-            _ = tokio::signal::ctrl_c() => {
+            _ = stop_requested() => {
                 if let Some(session) = held.take() {
                     session.close().await;
                 }
@@ -929,6 +929,40 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
                 return Ok(());
             }
         }
+    }
+}
+
+/// Wait for either of the signals that mean stop.
+///
+/// Ctrl-C and SIGTERM both, and the second one is the one that matters. The
+/// app that runs this agent stops it with `Process.terminate()`, which sends
+/// SIGTERM, and an agent that does not handle it is killed outright with the
+/// Bluetooth link still open. The charger takes one connection at a time and
+/// holds a dead one until its own timeout expires, so the replacement agent
+/// cannot connect for tens of minutes. That is not a tidy shutdown detail: a
+/// charge running through that window goes unrecorded, and once the charger
+/// finishes it reports `done`, which starts no session, so the whole rest of
+/// the charge is lost. Measured at forty four minutes on a real charge.
+async fn stop_requested() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = terminate.recv() => {}
+                }
+            }
+            // No handler to be had, so fall back rather than never stopping.
+            Err(_) => {
+                tokio::signal::ctrl_c().await.ok();
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await.ok();
     }
 }
 

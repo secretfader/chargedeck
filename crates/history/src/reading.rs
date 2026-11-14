@@ -37,6 +37,13 @@ pub enum RunState {
     Done,
     /// The charger stopped on an error.
     Fault,
+    /// A status code the decoder has seen but cannot name.
+    ///
+    /// Kept apart from [`RunState::Unknown`], which means nothing is known at
+    /// all. This means the charger said something definite that has not been
+    /// identified yet, and the difference matters: treating it as "nothing is
+    /// happening" ends whatever run was going on, which loses the run.
+    Unrecognised(u8),
 }
 
 impl RunState {
@@ -142,6 +149,15 @@ pub struct Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unrecognised_code_neither_runs_nor_opens_a_session() {
+        // It must not start a run, because nobody knows what it means. What
+        // it must also not do is end one, and that is handled by the
+        // recorder rather than here.
+        assert!(!RunState::Unrecognised(7).is_running());
+        assert_eq!(RunState::Unrecognised(7).kind(), None);
+    }
 
     #[test]
     fn only_the_running_states_count_as_running() {

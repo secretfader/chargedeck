@@ -41,6 +41,15 @@ use crate::session::{Change, Phase, Recorder, Session};
 /// what a crash can lose to the same.
 const CHECKPOINT_EVERY_S: i64 = 120;
 
+/// How recently a closed run must have ended to be worth taking back.
+///
+/// Twelve hours, measured against the newest ending on file rather than
+/// against the clock, so that reading an old record does not resurrect
+/// anything. Generous because the cost of offering a stale candidate is
+/// nothing: a run is only taken back when the charger's own clock derives
+/// exactly the same start time, which a different run will not.
+const ADOPTABLE_FOR_S: i64 = 12 * 3_600;
+
 /// What went wrong with the record.
 #[derive(Debug)]
 pub enum Error {
@@ -140,7 +149,13 @@ impl Ledger {
             book.put(pack);
         }
         let mut held: BTreeMap<String, Session> = BTreeMap::new();
-        for session in sessions {
+        for mut session in sessions {
+            // Runs recorded before the field existed carry their last current
+            // only in the trace. Lift it out now, so that compacting away the
+            // trace later cannot change whether a charge counts as finished.
+            if session.end_current_ma.is_none() {
+                session.end_current_ma = session.trace.last().and_then(|point| point.current_ma);
+            }
             held.insert(session.id.clone(), session);
         }
         let open: Vec<Session> = held
@@ -149,10 +164,29 @@ impl Ledger {
             .cloned()
             .collect();
 
+        // Runs closed recently enough that the charger could still be in the
+        // middle of them. The process can be restarted between a run being
+        // written off during an outage and the charger coming back, so these
+        // have to survive a restart or the recovery cannot happen.
+        let newest = held
+            .values()
+            .filter_map(|session| session.ended)
+            .max()
+            .unwrap_or(0);
+        let adoptable: Vec<Session> = held
+            .values()
+            .filter(|session| {
+                session
+                    .ended
+                    .is_some_and(|ended| newest - ended <= ADOPTABLE_FOR_S)
+            })
+            .cloned()
+            .collect();
+
         Ok(Ledger {
             root,
             book,
-            recorder: Recorder::resuming(open),
+            recorder: Recorder::resuming_with(open, adoptable),
             sessions: held,
             checkpointed: BTreeMap::new(),
             warnings,

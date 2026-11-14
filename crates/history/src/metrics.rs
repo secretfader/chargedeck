@@ -188,7 +188,7 @@ impl Rollup {
 fn health(pack: &Pack, sessions: &[&Session]) -> PackHealth {
     let charges: Vec<&&Session> = sessions
         .iter()
-        .filter(|session| session.kind == Kind::Charge && session.complete)
+        .filter(|session| session.kind == Kind::Charge && session.finished())
         .collect();
 
     let points: Vec<HealthPoint> = {
@@ -235,7 +235,7 @@ fn health(pack: &Pack, sessions: &[&Session]) -> PackHealth {
         retired: pack.retired,
         charges: u32::try_from(charges.len()).unwrap_or(u32::MAX),
         interrupted: count(sessions, |session| {
-            session.kind == Kind::Charge && !session.complete
+            session.kind == Kind::Charge && !session.finished()
         }),
         discharges: count(sessions, |session| session.kind == Kind::Discharge),
         total_charge_mah,
@@ -275,7 +275,7 @@ fn point(session: &Session) -> HealthPoint {
     HealthPoint {
         session: session.id.clone(),
         at: session.started,
-        complete: session.complete,
+        complete: session.finished(),
         charge_mah: session.charge_mah,
         capacity_mah: session.measured_capacity_mah(),
         duration_s: session.seconds(),

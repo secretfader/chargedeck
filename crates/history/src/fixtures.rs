@@ -43,6 +43,8 @@ pub fn charge(id: &str, started: i64, start_soc: u8, charge_mah: u32, duration_s
         max_spread_mv: Some(30),
         end_spread_mv: Some(12),
         end_resistance_tenths_mohm: vec![95, 98, 91, 99, 94, 96],
+        end_current_ma: Some(2_000),
+        unrecognised: Vec::new(),
         samples: duration_s / 60,
         trace: Vec::new(),
         curve: curve(start_soc, duration_s),

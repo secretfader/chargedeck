@@ -66,10 +66,11 @@ pub fn metrics_file(state_file: &str) -> PathBuf {
 
 /// A decoded channel, as the recorder wants it.
 ///
-/// The one lossy step is the activity: the decoder keeps an unrecognised
-/// state code as a number so it survives into a log, and here that cannot be
-/// scored as anything, so it becomes unknown and ends whatever run was going
-/// on. An unknown state is not a reason to keep counting a charge.
+/// An unrecognised status code is carried across as such, with its number.
+/// It used to be folded into "nothing is known", which ended whatever run
+/// was going on: one undecoded byte midway through a charge split the charge
+/// in two and marked the first half as interrupted. The recorder decides
+/// now, and keeps the run alive while the charger's clock goes forwards.
 pub fn reading(channel: &Channel, at: i64) -> Reading {
     Reading {
         at,
@@ -82,7 +83,8 @@ pub fn reading(channel: &Channel, at: i64) -> Reading {
             Activity::Storage => RunState::Storage,
             Activity::Done => RunState::Done,
             Activity::Fault => RunState::Fault,
-            Activity::Unknown | Activity::Code(_) => RunState::Unknown,
+            Activity::Code(code) => RunState::Unrecognised(code),
+            Activity::Unknown => RunState::Unknown,
         },
         chemistry: channel.chemistry.to_string(),
         set_cells: channel.set_cells,
@@ -206,7 +208,7 @@ pub fn show_sessions(ledger: &Ledger, limit: usize, pack: Option<&str>) {
                 .unwrap_or_else(|| "-".to_string()),
             resistance,
             session.pack.as_deref().unwrap_or("unassigned"),
-            match (session.ended.is_none(), session.complete) {
+            match (session.ended.is_none(), session.finished()) {
                 (true, _) => "  (running)",
                 (false, false) => "  (stopped early)",
                 (false, true) => "",
@@ -295,14 +297,23 @@ mod tests {
     }
 
     #[test]
-    fn an_unrecognised_state_code_is_not_counted_as_a_run() {
+    fn an_unrecognised_state_code_keeps_its_number() {
+        // So the recorder can tell "the charger said something I cannot
+        // name" apart from "nothing is known", and so the number survives
+        // into the record where it can be chased.
         let channel = Channel {
             index: 1,
             activity: Activity::Code(0x7F),
             ..Channel::default()
         };
-        assert_eq!(reading(&channel, 0).state, RunState::Unknown);
+        assert_eq!(reading(&channel, 0).state, RunState::Unrecognised(0x7F));
         assert!(!reading(&channel, 0).state.is_running());
+
+        let empty = Channel {
+            index: 1,
+            ..Channel::default()
+        };
+        assert_eq!(reading(&empty, 0).state, RunState::Unknown);
     }
 
     #[test]

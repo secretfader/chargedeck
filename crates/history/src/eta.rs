@@ -148,7 +148,7 @@ fn from_history(open: &Session, live: &Reading, past: &[Session], soc: u8) -> Op
         .filter(|session| {
             session.id != open.id
                 && session.kind == open.kind
-                && session.complete
+                && session.finished()
                 && !session.resumed
                 && session.elapsed_at(soc).is_some()
                 && session

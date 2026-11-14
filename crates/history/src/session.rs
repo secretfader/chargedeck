@@ -29,11 +29,29 @@ use crate::reading::{Kind, Reading, RunState};
 
 /// How long a channel may go unheard before its run is written off.
 ///
-/// Longer than any ordinary gap in polling and shorter than a charge. The
-/// case it exists for is the charger being switched off mid run: nothing
-/// arrives to close the session, and without this it would sit open forever
-/// and swallow the next unrelated run.
-const SILENCE_S: i64 = 600;
+/// An hour. It was ten minutes, and ten minutes turned a Bluetooth outage
+/// into a lost charge: the link went down mid charge, the run was written
+/// off as interrupted, and by the time the charger could be reached again it
+/// was reporting `done`, which starts no session. Half a charge vanished.
+///
+/// Being unreachable is not evidence that a run ended. The case this exists
+/// for is narrower: the charger switched off mid run, where nothing ever
+/// arrives to close the session and without this it would sit open forever
+/// and swallow the next unrelated run. An hour serves that and leaves any
+/// realistic outage alone, and a run written off wrongly can now be taken
+/// back anyway.
+const SILENCE_S: i64 = 3_600;
+
+/// How many closed runs per channel stay eligible to be taken back.
+const ADOPTABLE: usize = 4;
+
+/// The state of charge above which a tapering current means a finished charge.
+///
+/// Ninety seven rather than a hundred. The charger's own percentage reaches
+/// its ceiling a little before it stops, and a charge sitting at 99 per cent
+/// with the current a third of the way down is finished by any useful
+/// definition.
+const TAIL_SOC: u8 = 97;
 
 /// How often the run is sampled into its own trace.
 const TRACE_EVERY_S: u32 = 60;
@@ -109,6 +127,18 @@ pub struct Session {
     pub end_spread_mv: Option<u32>,
     /// Per cell internal resistance at the end, in tenths of a milliohm.
     pub end_resistance_tenths_mohm: Vec<u32>,
+    /// The current at the last reading, in milliamps.
+    ///
+    /// Kept because it is how a finished charge is recognised when the
+    /// charger never said so. See [`Session::finished`].
+    #[serde(default)]
+    pub end_current_ma: Option<i32>,
+    /// Status codes seen during this run that the decoder cannot name.
+    ///
+    /// Recorded rather than discarded so that an unknown code which
+    /// interrupts a run leaves evidence of which code it was.
+    #[serde(default)]
+    pub unrecognised: Vec<u8>,
     /// How many readings went into this.
     pub samples: u32,
     /// A thinned record of the run itself, for drawing it later.
@@ -139,6 +169,54 @@ impl Session {
         })
     }
 
+    /// Whether the run reached the end of its programme.
+    ///
+    /// [`Session::complete`] records only that the charger said `Done`, and
+    /// on its own that is too strict to be useful. The charger holds that
+    /// state briefly, a poll can miss it, and an unrecognised status code in
+    /// between loses it altogether. Every charge on the first real record
+    /// came out as interrupted, including one that ran from 24 to 99 per cent
+    /// with the current tapering to a third of the programmed figure. That is
+    /// a finished charge by any reading, and throwing it away cost the best
+    /// capacity measurement on file.
+    ///
+    /// So a charge also counts as finished if it ended where only a finished
+    /// charge can be: high state of charge, with the current fallen well
+    /// below the programmed current. That combination is the constant voltage
+    /// tail, and a charge interrupted in its constant current phase cannot
+    /// imitate it, because the current is still at the full programmed figure
+    /// right up to the moment it stops.
+    pub fn finished(&self) -> bool {
+        self.complete || self.ended_in_the_tail()
+    }
+
+    /// Whether the run ended deep in the constant voltage tail.
+    fn ended_in_the_tail(&self) -> bool {
+        if self.kind != Kind::Charge {
+            return false;
+        }
+        let Some(soc) = self.end_soc else {
+            return false;
+        };
+        let Some(target) = self.target_ma.filter(|ma| *ma > 0) else {
+            return false;
+        };
+        let Some(current) = self.last_current_ma() else {
+            return false;
+        };
+        soc >= TAIL_SOC && current >= 0 && u32::try_from(current).unwrap_or(u32::MAX) * 2 <= target
+    }
+
+    /// The current at the end, from the field or from the trace behind it.
+    ///
+    /// The fallback exists for runs recorded before the field did. The
+    /// ledger fills it in on load, so a compaction that prunes the trace
+    /// cannot change the verdict afterwards.
+    fn last_current_ma(&self) -> Option<i32> {
+        self.end_current_ma
+            .or_else(|| self.trace.last().and_then(|point| point.current_ma))
+    }
+
     /// How many points of charge the run put in or took out.
     pub fn soc_span(&self) -> Option<u8> {
         let (start, end) = (self.start_soc?, self.end_soc?);
@@ -153,7 +231,7 @@ impl Session {
     /// cent before anything else goes wrong, so a short top up is refused
     /// rather than averaged in.
     pub fn measured_capacity_mah(&self) -> Option<u32> {
-        if !self.complete || self.resumed || self.kind != Kind::Charge {
+        if !self.finished() || self.resumed || self.kind != Kind::Charge {
             return None;
         }
         let span = self.soc_span()?;
@@ -247,6 +325,14 @@ struct Open {
 #[derive(Debug, Clone, Default)]
 pub struct Recorder {
     open: Vec<Open>,
+    /// Runs that have been closed but could still prove to be the same run.
+    ///
+    /// A session is identified by its channel and the moment the charger's
+    /// own clock says the run began, so a reading arriving after a wrongly
+    /// closed run derives the very same identity. That is proof enough that
+    /// it is the same charge, and taking the old session back is the only
+    /// way to keep the half of it already recorded.
+    recent: Vec<Session>,
 }
 
 impl Recorder {
@@ -261,6 +347,15 @@ impl Recorder {
     /// disk with their identifiers and their curves, and the next reading
     /// from the charger continues them rather than starting a duplicate.
     pub fn resuming(sessions: Vec<Session>) -> Self {
+        Recorder::resuming_with(sessions, Vec::new())
+    }
+
+    /// As [`Recorder::resuming`], and with runs that may still be taken back.
+    ///
+    /// `adoptable` are recently closed runs. Seeding them matters because the
+    /// process can be restarted between a run being wrongly written off and
+    /// the charger becoming reachable again.
+    pub fn resuming_with(sessions: Vec<Session>, adoptable: Vec<Session>) -> Self {
         let open = sessions
             .into_iter()
             .filter(|session| session.ended.is_none())
@@ -270,7 +365,13 @@ impl Recorder {
                 session,
             })
             .collect();
-        Recorder { open }
+        Recorder {
+            open,
+            recent: adoptable
+                .into_iter()
+                .filter(|session| session.ended.is_some())
+                .collect(),
+        }
     }
 
     /// Every run currently in progress.
@@ -336,6 +437,21 @@ impl Recorder {
                 absorb(open, reading);
                 changes.push(self.close(at, reading.at, true));
             }
+            // A code nobody has identified yet, with the charger's own clock
+            // still going forwards. The clock is the authority on whether a
+            // run is still a run, so carry on rather than throwing the rest
+            // of the charge away over a byte that has not been decoded.
+            (Some(at), RunState::Unrecognised(code)) if self.clock_advances(at, reading) => {
+                let open = &mut self.open[at];
+                if !open.session.unrecognised.contains(&code) {
+                    open.session.unrecognised.push(code);
+                }
+                absorb(open, reading);
+                changes.push(Change {
+                    session: open.session.clone(),
+                    phase: Phase::Running,
+                });
+            }
             // Idle, faulted or unreadable. The run stopped without finishing,
             // and the reading carries no pack to record.
             (Some(at), _) => {
@@ -345,6 +461,18 @@ impl Recorder {
             (None, state) if state.is_running() => {
                 if let Some(change) = self.start(reading) {
                     changes.push(change);
+                }
+            }
+            // The charger reports a finished run and nothing is open. If a
+            // run was written off while the charger was unreachable, this is
+            // its ending arriving late, and it is worth far more than the
+            // nothing that used to be done with it: without this, a charge
+            // interrupted by an outage is recorded as having stopped halfway
+            // and the rest of it never appears at all.
+            (None, RunState::Done) => {
+                if let Some(at) = self.adopt(reading, None) {
+                    absorb(&mut self.open[at], reading);
+                    changes.push(self.close(at, reading.at, true));
                 }
             }
             (None, _) => {}
@@ -377,6 +505,18 @@ impl Recorder {
             .collect()
     }
 
+    /// Whether the charger's clock has gone forwards since the last reading.
+    ///
+    /// Separate from [`Recorder::continues`] because it asks only about the
+    /// clock, with no opinion about what the status word says.
+    fn clock_advances(&self, at: usize, reading: &Reading) -> bool {
+        match (self.open[at].last_elapsed, reading.elapsed_s) {
+            (Some(before), Some(now)) => now >= before,
+            (Some(_), None) => false,
+            (None, _) => false,
+        }
+    }
+
     /// Whether a reading belongs to the run already open on its channel.
     fn continues(&self, at: usize, reading: &Reading) -> bool {
         let open = &self.open[at];
@@ -395,9 +535,52 @@ impl Recorder {
         }
     }
 
+    /// The identity a reading would give a run on its channel.
+    fn identity(reading: &Reading) -> (String, i64) {
+        let elapsed = reading.elapsed_s.unwrap_or(0);
+        let started = reading.at - i64::from(elapsed);
+        (format!("c{}-{}", reading.channel, started), started)
+    }
+
+    /// Take a closed run back, if this reading belongs to it.
+    ///
+    /// Returns the index of the now open run. The charger's clock is what
+    /// decides: a reading that derives the same start time as a closed run on
+    /// the same channel is a reading from that same run, whatever happened in
+    /// between.
+    fn adopt(&mut self, reading: &Reading, kind: Option<Kind>) -> Option<usize> {
+        let (id, _) = Self::identity(reading);
+        let found = self
+            .recent
+            .iter()
+            .position(|session| session.id == id && kind.is_none_or(|kind| session.kind == kind))?;
+
+        let mut session = self.recent.remove(found);
+        session.ended = None;
+        session.complete = false;
+        self.open.push(Open {
+            last_elapsed: session.duration_s,
+            mw_seconds: session.energy_mwh.unwrap_or(0) * 3_600,
+            session,
+        });
+        Some(self.open.len() - 1)
+    }
+
     /// Open a run for a reading, if the reading describes one.
     fn start(&mut self, reading: &Reading) -> Option<Change> {
         let kind = reading.state.kind()?;
+
+        // A run written off while the charger was unreachable, now shown to
+        // be the same run. Continue it rather than starting a second one and
+        // abandoning everything already recorded of the first.
+        if let Some(at) = self.adopt(reading, Some(kind)) {
+            absorb(&mut self.open[at], reading);
+            return Some(Change {
+                session: self.open[at].session.clone(),
+                phase: Phase::Opened,
+            });
+        }
+
         let elapsed = reading.elapsed_s.unwrap_or(0);
         let started = reading.at - i64::from(elapsed);
         let fingerprint = Fingerprint::new(&reading.chemistry, reading.cells);
@@ -431,6 +614,8 @@ impl Recorder {
                 max_spread_mv: reading.spread_mv,
                 end_spread_mv: reading.spread_mv,
                 end_resistance_tenths_mohm: reading.resistance_tenths_mohm.clone(),
+                end_current_ma: reading.current_ma,
+                unrecognised: Vec::new(),
                 samples: 1,
                 curve: Vec::new(),
                 trace: Vec::new(),
@@ -459,6 +644,27 @@ impl Recorder {
         if open.mw_seconds > 0 {
             open.session.energy_mwh = Some(open.mw_seconds / 3_600);
         }
+
+        // Keep it where it can be taken back, in case this close turns out to
+        // have been a Bluetooth outage rather than the end of the run. Only
+        // the last few per channel, since the older ones can no longer match
+        // a clock that is still going.
+        let channel = open.session.channel;
+        self.recent.push(open.session.clone());
+        let mut kept = 0;
+        let mut pruned: Vec<Session> = Vec::with_capacity(self.recent.len());
+        for session in self.recent.drain(..).rev() {
+            if session.channel == channel {
+                kept += 1;
+                if kept > ADOPTABLE {
+                    continue;
+                }
+            }
+            pruned.push(session);
+        }
+        pruned.reverse();
+        self.recent = pruned;
+
         Change {
             session: open.session,
             phase: Phase::Closed,
@@ -512,6 +718,12 @@ fn absorb(open: &mut Open, reading: &Reading) {
     }
     if let Some(ma) = reading.current_ma {
         session.peak_current_ma = Some(session.peak_current_ma.unwrap_or(i32::MIN).max(ma));
+        session.end_current_ma = Some(ma);
+    }
+    if let RunState::Unrecognised(code) = reading.state {
+        if !session.unrecognised.contains(&code) {
+            session.unrecognised.push(code);
+        }
     }
     if let Some(temp) = reading.temp_dc {
         session.peak_temp_dc = Some(session.peak_temp_dc.unwrap_or(i16::MIN).max(temp));
@@ -761,6 +973,112 @@ mod tests {
     }
 
     #[test]
+    fn a_run_written_off_during_an_outage_is_taken_back() {
+        // Exactly what happened on the bench: the link went down mid charge,
+        // the run was written off for silence, and when the charger could be
+        // reached again it was still the same charge on the same clock.
+        let readings = full_charge(1_000);
+        let mut recorder = Recorder::new();
+        for reading in &readings[..10] {
+            recorder.observe(reading);
+        }
+        let id = recorder.on_channel(1).unwrap().id.clone();
+
+        // Nothing heard for long enough that it is given up on.
+        let written_off = recorder.tick(1_000 + 10_000);
+        assert_eq!(written_off.len(), 1);
+        assert!(!written_off[0].session.complete);
+        assert!(recorder.on_channel(1).is_none());
+
+        // The charger comes back, still on the same run.
+        let mut later = Vec::new();
+        for reading in &readings[10..] {
+            later.extend(recorder.observe(reading));
+        }
+
+        let finished = closed(&later);
+        assert_eq!(finished.len(), 1, "one charge, not a half and an orphan");
+        assert_eq!(finished[0].id, id, "the same run, taken back");
+        assert!(finished[0].complete);
+        assert_eq!(finished[0].start_soc, Some(20), "the first half survived");
+        assert_eq!(finished[0].end_soc, Some(100));
+        assert_eq!(finished[0].charge_mah, Some(1_000));
+    }
+
+    #[test]
+    fn a_completion_arriving_after_an_outage_still_lands() {
+        // The worst version, and the one that lost a real charge: by the time
+        // the charger could be reached it had finished, and a completion with
+        // nothing open used to be discarded entirely.
+        let readings = full_charge(1_000);
+        let mut recorder = Recorder::new();
+        for reading in &readings[..10] {
+            recorder.observe(reading);
+        }
+        recorder.tick(1_000 + 10_000);
+        assert!(recorder.on_channel(1).is_none());
+
+        // Only the final frame gets through, long after.
+        let done = readings.last().unwrap();
+        let changes = recorder.observe(done);
+
+        let finished = closed(&changes);
+        assert_eq!(finished.len(), 1, "the ending was not thrown away");
+        assert!(finished[0].complete);
+        assert_eq!(finished[0].end_soc, Some(100));
+        assert_eq!(finished[0].charge_mah, Some(1_000));
+        assert_eq!(finished[0].start_soc, Some(20), "with its beginning intact");
+    }
+
+    #[test]
+    fn a_genuinely_new_run_is_not_mistaken_for_one_being_taken_back() {
+        // A pack pulled and replaced zeroes the charger's clock, so the run
+        // derives a different identity and must not absorb the old one.
+        let readings = full_charge(1_000);
+        let mut recorder = Recorder::new();
+        for reading in &readings[..10] {
+            recorder.observe(reading);
+        }
+        recorder.tick(1_000 + 10_000);
+
+        let fresh = charging(1_000 + 20_000, 0, 15, 0);
+        let changes = recorder.observe(&fresh);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].phase, Phase::Opened);
+        assert_eq!(changes[0].session.start_soc, Some(15));
+        assert_ne!(changes[0].session.id, format!("c1-{}", 1_000));
+    }
+
+    #[test]
+    fn a_run_taken_back_survives_the_process_restarting() {
+        let readings = full_charge(1_000);
+        let mut first = Recorder::new();
+        for reading in &readings[..10] {
+            first.observe(reading);
+        }
+        let written_off: Vec<Session> = first
+            .tick(1_000 + 10_000)
+            .into_iter()
+            .map(|change| change.session)
+            .collect();
+        let id = written_off[0].id.clone();
+
+        // A new process, seeded from what is on disk: nothing open, and one
+        // recently closed run that may yet turn out to be live.
+        let mut second = Recorder::resuming_with(Vec::new(), written_off);
+        let mut later = Vec::new();
+        for reading in &readings[10..] {
+            later.extend(second.observe(reading));
+        }
+
+        let finished = closed(&later);
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].id, id);
+        assert!(finished[0].complete);
+        assert_eq!(finished[0].start_soc, Some(20));
+    }
+
+    #[test]
     fn a_charger_switched_off_mid_run_is_written_off() {
         let readings = full_charge(1_000);
         let (mut recorder, _) = run(&readings[..10]);
@@ -800,6 +1118,122 @@ mod tests {
         // 1000 mAh put in over 80 points of charge is a 1250 mAh pack.
         assert_eq!(finished[0].measured_capacity_mah(), Some(1_250));
         assert_eq!(finished[0].soc_span(), Some(80));
+    }
+
+    /// A charge that tapers to a stop without the charger ever saying so.
+    ///
+    /// The numbers are from a real 2S run: 24 to 99 per cent, programmed at
+    /// 800 mA, with the current fallen to 286 mA by the end.
+    fn tapering_charge() -> Vec<Reading> {
+        let mut readings = Vec::new();
+        for step in 0..=37u32 {
+            let soc = 24 + u8::try_from(step * 2).unwrap().min(75);
+            let mut reading = charging(
+                1_000 + i64::from(step) * 60,
+                step * 60,
+                soc.min(99),
+                step * 12,
+            );
+            reading.target_ma = Some(800);
+            reading.current_ma = Some(match soc {
+                0..=92 => 800,
+                93..=97 => 520,
+                _ => 286,
+            });
+            readings.push(reading);
+        }
+        // And then it simply stops, with no completion frame at all.
+        readings.push(idle(1_000 + 2_400));
+        readings
+    }
+
+    #[test]
+    fn a_charge_that_tapered_to_a_stop_counts_as_finished() {
+        let finished = closed(&run(&tapering_charge()).1);
+        assert_eq!(finished.len(), 1);
+        let session = &finished[0];
+
+        // The charger never said so, which is the whole point.
+        assert!(!session.complete);
+        assert!(
+            session.finished(),
+            "99 per cent with the current a third of the way down is a finished charge"
+        );
+        // And so it can measure the pack, which was the thing being lost.
+        assert!(session.measured_capacity_mah().is_some());
+    }
+
+    #[test]
+    fn a_charge_cut_off_at_full_current_is_not_mistaken_for_a_finished_one() {
+        // Real numbers from an interrupted run: 44 per cent, programmed at
+        // 2 A, still pulling 1996 mA when it stopped. Nothing about that
+        // resembles the end of a charge.
+        let mut readings = full_charge(1_000);
+        readings.truncate(12);
+        readings.push(idle(1_000 + 700));
+
+        let session = closed(&run(&readings).1).remove(0);
+        assert!(!session.complete);
+        assert!(!session.finished());
+        assert_eq!(session.measured_capacity_mah(), None);
+    }
+
+    #[test]
+    fn a_full_pack_still_at_full_current_is_not_finished_either() {
+        // State of charge alone is not enough. A pack reading a hundred per
+        // cent while the charger is still pushing the whole programmed
+        // current has not reached its tail.
+        let mut readings: Vec<Reading> = (0..5u32)
+            .map(|step| charging(1_000 + i64::from(step) * 60, step * 60, 100, step * 25))
+            .collect();
+        readings.push(idle(1_000 + 400));
+
+        let session = closed(&run(&readings).1).remove(0);
+        assert!(!session.finished(), "the current never tapered");
+    }
+
+    #[test]
+    fn an_unrecognised_status_code_does_not_cut_a_charge_in_half() {
+        // The charger emits a code the decoder cannot name, partway through.
+        // Its own clock keeps going, so the run keeps going.
+        let mut readings = full_charge(1_000);
+        for index in [8usize, 9, 10] {
+            readings[index].state = RunState::Unrecognised(0x07);
+        }
+
+        let changes = run(&readings).1;
+        let finished = closed(&changes);
+        assert_eq!(finished.len(), 1, "one charge, not two");
+        assert!(finished[0].complete);
+        assert_eq!(finished[0].start_soc, Some(20));
+        // And the code is kept, so it can be chased rather than guessed at.
+        assert_eq!(finished[0].unrecognised, vec![0x07]);
+    }
+
+    #[test]
+    fn an_unrecognised_code_with_the_clock_stopped_still_ends_the_run() {
+        // Without a clock going forwards there is nothing to say the run is
+        // still a run, so the conservative reading wins.
+        let mut readings = full_charge(1_000);
+        readings.truncate(8);
+        let mut stalled = readings.last().unwrap().clone();
+        stalled.state = RunState::Unrecognised(0x07);
+        stalled.elapsed_s = None;
+        stalled.at += 60;
+        readings.push(stalled);
+
+        let finished = closed(&run(&readings).1);
+        assert_eq!(finished.len(), 1);
+        assert!(!finished[0].finished());
+    }
+
+    #[test]
+    fn an_unrecognised_code_never_starts_a_run_of_its_own() {
+        let mut recorder = Recorder::new();
+        let mut reading = charging(1_000, 0, 30, 0);
+        reading.state = RunState::Unrecognised(0x07);
+        assert!(recorder.observe(&reading).is_empty());
+        assert!(recorder.on_channel(1).is_none());
     }
 
     #[test]

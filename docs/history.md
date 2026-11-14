@@ -15,6 +15,15 @@ session is a stretch over which that number only goes forwards.
 
 Nothing else works. Wall clock timing cannot tell a dropped Bluetooth link
 from a finished charge, and it cannot tell a restarted agent from a new run.
+
+The same clock is what makes a run recoverable. A run is identified by its
+channel and the moment the charger says it began, so a reading arriving after
+a run was wrongly written off derives the very same identity. That is proof
+it is the same charge, and the written-off run is taken back rather than a
+second one started. A completion arriving late is taken the same way, which
+matters because a charge that finishes during an outage reports `done`, and
+`done` starts no session: without this the whole second half of such a charge
+simply never appears.
 The charger has been counting the whole time, so:
 
 - the link dropping for a minute does not split one charge into two,
@@ -22,9 +31,28 @@ The charger has been counting the whole time, so:
 - a pack pulled off and put straight back on starts a new one, because the
   charger zeroes its clock even though nothing visible changed.
 
-A session that is interrupted is kept and marked `complete: false`. It is
-excluded from every average, because a charge that was stopped early says
-nothing about how long a charge takes or what the pack holds.
+A session that is interrupted is kept and excluded from every average,
+because a charge that was stopped early says nothing about how long a charge
+takes or what the pack holds.
+
+Deciding which is which cannot rest on the charger saying `Done`. It holds
+that state briefly, a poll can miss it, and an unrecognised status code in
+between loses it. On the first real record every single charge came out as
+interrupted, including a 2S run from 24 to 99 per cent whose current had
+tapered to 286 mA against a programmed 800 mA. That is a finished charge by
+any reading, and discarding it cost the best capacity measurement on file.
+
+So a charge also counts as finished if it ended where only a finished charge
+can be: at 97 per cent or above, with the current fallen to half the
+programmed figure or less. That is the constant voltage tail. A charge
+interrupted in its constant current phase cannot imitate it, because the
+current is still at the full programmed figure right up to the moment it
+stops, which is exactly what the interrupted runs on the same record show.
+
+For the same reason, an unrecognised status code no longer ends a run. The
+charger's clock is the authority: while it goes forwards the run is still a
+run, whatever the status byte says. The codes seen are recorded on the
+session so they can be chased rather than guessed at.
 
 ## A pack is a guess, and says so
 
@@ -37,13 +65,22 @@ matching several goes to whichever was used most recently, because the common
 case is the same pack going back on. A fingerprint matching none creates a
 pack.
 
+One more rule does most of the work of telling identical packs apart: a pack
+that is on the charger right now, on the other channel, is excluded. One
+battery cannot be in two sockets at once. So charging two 6S packs side by
+side forces the second channel to conclude it is holding a different battery,
+which it is. Without that, both channels land on one pack and its cycle count
+carries two batteries' worth of wear. A pack carried from one socket to the
+other later is still one pack, because by then nothing is in use.
+
 Charge current is deliberately not part of the fingerprint. The same pack at
 2 A one day and 4 A the next is still the same pack; folding the rate into its
 identity would double the count and halve every average.
 
-Where the guess is wrong: two identical packs charged alternately both land on
-whichever was used last, so one collects every cycle and the other none. That
-is why `chargedeck pack add` and `chargedeck pack move` exist. The automatic
+Where the guess is still wrong: two identical packs charged one after the other,
+never at the same time, both land on whichever was used last, so one collects
+every cycle and the other none. Nothing on the wire can separate those. That is
+why `chargedeck pack add` and `chargedeck pack move` exist. The automatic
 answer is a default that keeps the record useful with no effort, not a claim
 that the charger can tell batteries apart.
 
