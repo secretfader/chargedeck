@@ -312,7 +312,13 @@ struct ChargedeckWidgetEntryView: View {
             default: MediumView(state: entry.state)
             }
         }
-        .containerBackground(.fill.tertiary, for: .widget)
+        // A real material, not a fill. `.fill.tertiary` is a faint
+        // translucent grey: against a plain desktop it passes, and against a
+        // photograph it disappears, leaving the text sitting on the
+        // wallpaper with nothing behind it. `.regularMaterial` is the frosted
+        // panel the system's own widgets use, so this sits on the desktop
+        // looking like Weather and Calendar rather than like a mistake.
+        .containerBackground(.regularMaterial, for: .widget)
         // Clicking the widget opens Chargedeck. Without this the widget is a
         // dead end on a machine whose menu bar is full.
         .widgetURL(URL(string: "chargedeck://open"))
