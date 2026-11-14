@@ -410,6 +410,27 @@ pub fn reading(
     }
 }
 
+/// Print the charger's settings, in the terms the charger uses.
+pub fn settings(settings: &chargedeck_x1::ovonic::Settings) {
+    println!("name                {}", settings.name);
+    println!("buzzer volume       {}", settings.volume);
+    println!("when a run ends     sounds {}", settings.chime);
+    println!("backlight           {}", settings.backlight);
+    println!("language            {}", settings.language);
+    println!("input power limit   {} W", settings.input_max_power_w);
+    println!(
+        "input voltage floor {:.3} V",
+        f64::from(settings.input_min_voltage_mv) / 1000.0
+    );
+    println!(
+        "safety timer        {} ({} s)",
+        crate::history::clock(u32::from(settings.safety_time_s)),
+        settings.safety_time_s
+    );
+    println!("safety capacity     {} mAh", settings.safety_capacity_mah);
+    println!("trickle ends at     {}%", settings.trickle_end_percent);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

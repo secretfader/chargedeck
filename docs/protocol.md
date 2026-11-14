@@ -255,7 +255,8 @@ plainly: this is not a secret and it protects nothing.
 | `0x43` | channel | Running status for one channel |
 | `0x44` | channel | Battery parameters |
 | `0x45` | channel | Stop the program |
-| `0x46` | none | Settings |
+| `0x46` | none | Read settings |
+| `0x47` | 22 bytes | Write settings |
 | `0x4D`, `0x4E`, `0x4F` | channel | Seen in the app, not yet identified |
 | `0x21`, `0x22`, `0x30`, `0x32`, `0x33` | varies | Firmware update |
 
@@ -269,6 +270,47 @@ The handshake, exactly as it worked:
 -> A5 11 20 02 43 01 77 00                    status, channel 1
 <- 73 bytes
 ```
+
+### Settings, commands `0x46` and `0x47`
+
+`0x46` with no payload reads them. `0x47` writes the same twenty two bytes
+back. There is no way to send one field: changing the buzzer means handing
+back the input voltage floor, the safety timer and the safety capacity
+alongside it, so anything writing these must read them first and return every
+other byte untouched.
+
+Field names are the vendor app's own, from its `DeviceGetSystemInfo` model and
+its `sendSetSystemParams` builder. Offsets are from the start of the payload,
+little endian.
+
+| Offset | Size | Field | Idle capture |
+|---|---|---|---|
+| 0 | 1 | `volumeSize`, the buzzer | 1 |
+| 1 | 1 | `backLight` | 1 |
+| 2 | 1 | `completeSound` **plus one** | 2 |
+| 3 | 1 | `currentLanguageIndex` | 1 |
+| 4 | 6 | `equipmentName`, ASCII | `GD1000` |
+| 10 | 2 | `inputMaximumPower`, watts | 800 |
+| 12 | 2 | `inputMinimumVoltage`, millivolts | 7000 |
+| 14 | 2 | `securityTaskScheduling`, seconds | 7200 |
+| 16 | 1 | `supportLanguageTypes` | 10 |
+| 17 | 1 | `terminateTricklePercentage` | 127 |
+| 18 | 4 | `securityTaskCapacity`, milliamp hours | 999999 |
+
+Two of these carry traps.
+
+The buzzer counts from one, not nought: `1` is silent, then `2`, `3`, `4` for
+low, middle and high. Reading `0` would be a value the app has no name for.
+
+`completeSound` is stored one higher than the value it means. The app writes
+`0` for "only sound once" and `1` for "repeatedly ringing", and both go on the
+wire one higher. The idle capture holds `2`, which is `1`, which is the
+charger ringing until somebody attends to it.
+
+Evidence: `captures/08-settings-and-unknown-commands.txt` for the reply, and
+the app's `SettingActivity` and `DeviceGetSystemInfo` for the names. The
+decode is pinned by a round trip test that re-encodes the captured reply and
+requires it back byte for byte.
 
 ### System information, command `0x42`
 

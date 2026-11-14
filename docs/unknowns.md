@@ -53,14 +53,22 @@ which sags under load and falls as it drains. A 7S pack near 27 V would
 nonetheless be indistinguishable from the AC rail on voltage alone, which is
 why this wants a real flag rather than a guess.
 
-**X1-20. What are the rest of the `0x46`, `0x4D` and `0x4E` replies?**
-All three were read for the first time on 2026-11-12 and only partly
-understood. `0x46` carries the ASCII string `GD1000`, which looks like an
-internal model name. `0x4D` and `0x4E` are per channel and came back as all
-`FF`, which on this charger means no reading, so they need a pack connected
-before they say anything.
 
 ## Settled
+
+**X1-20. What is in the `0x46` reply?** All of it, now. Eleven fields in
+twenty two bytes, and `0x47` writes them back. The field map is in
+`protocol.md`; the two traps are that the buzzer counts from one so silent is
+`1`, and that `completeSound` is stored one higher than the value it means.
+Settled 2026-11-14 from the vendor app, version 1.0.5, and pinned by a round
+trip test against the captured reply. `0x4D` and `0x4E` are still unidentified.
+
+**Where the app actually comes from.** Not the download centre, which has
+nothing. The QR code on the vendor's poster resolves to
+`grepow-ips.com:9898/Home/DownLoadIndex?guidchar=...`, whose page asks
+`/Home/GetGrpOutAppDetailData` for a JSON record naming the file under
+`/Content/OutApp/`. That also settles the doubt recorded below: the Play
+listing `com.grepow.ovonic` is this app and not some other product's.
 
 **X1-21. Why did nothing on the main queue ever run in the app?** Because the
 app was spinning at a hundred per cent of one core and its run loop never got

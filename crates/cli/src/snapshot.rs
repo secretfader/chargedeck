@@ -144,6 +144,38 @@ impl Session {
         Ok(sample)
     }
 
+    /// Send one frame and collect whatever comes back.
+    ///
+    /// For the commands that have no decoder yet, where the useful output is
+    /// the bytes themselves. Keeps the handshake and the reassembly that
+    /// `poke` would otherwise have to repeat, and drops frames whose
+    /// checksum does not agree so that a half received reply is never
+    /// presented as a reading.
+    pub async fn ask(&mut self, frame: &[u8], budget: Duration) -> Result<Vec<Vec<u8>>, String> {
+        self.link
+            .write(&self.write_to, frame)
+            .await
+            .map_err(|error| error.to_string())?;
+
+        let mut replies = Vec::new();
+        let until = Instant::now() + budget;
+        while Instant::now() < until {
+            let left = until.saturating_duration_since(Instant::now());
+            match self.link.next(left).await {
+                Ok(Some(notification)) => {
+                    for frame in self.reassembler.push(&notification.value) {
+                        if ovonic::checksum_ok(&frame) {
+                            replies.push(frame);
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        Ok(replies)
+    }
+
     /// Whether the link is still up.
     pub async fn connected(&self) -> bool {
         self.link.connected().await

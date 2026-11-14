@@ -81,6 +81,15 @@ pub enum Command {
         /// Only runs belonging to this pack.
         pack: Option<String>,
     },
+    /// Read the charger's own settings, and optionally change one.
+    Settings {
+        /// How loud the buzzer should be.
+        volume: Option<chargedeck_x1::ovonic::Volume>,
+        /// What the charger should do when a program finishes.
+        chime: Option<chargedeck_x1::ovonic::Chime>,
+        /// Write even while a channel is busy.
+        force: bool,
+    },
     /// List the packs on record and what is known about each.
     Packs,
     /// Change something about a pack, or move a run between packs.
@@ -239,6 +248,12 @@ COMMANDS:
     replay <file>         Run a capture back through the decoder. No radio.
     snapshot [file]       Take one reading as JSON. Prints it if no file given.
     agent --out <file>    Keep reading on an interval, for the desktop widget.
+    settings              Read the charger's settings, and change one:
+                            --volume off|low|medium|high   the buzzer
+                            --chime  once|repeat           when a run ends
+                          A charge ending with the chime on repeat is what
+                          beeps until somebody comes. Reads first and sends
+                          every other setting back untouched.
     probe                 Try candidate request frames until one gets an answer.
     poke <hex> [--to X]   Write bytes to a characteristic and print the reply.
                           Repeat --then <hex> to send more frames in order.
@@ -276,6 +291,9 @@ OPTIONS:
     --limit <n>           How many runs history prints. Default 20.
     --pack <id>           With history, only this pack's runs.
     --keep-traces <days>  With compact, how much detail to keep.
+    --volume <level>      With settings, off, low, medium or high.
+    --chime <when>        With settings, once or repeat.
+    --force               With settings, write even while a channel is busy.
     --capture <file>      With probe, record everything written and heard.
     --raw                 Print every frame, not just the decoded summary.
     --all                 With scan, print every device rather than likely ones.
@@ -323,6 +341,9 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
     let mut pack: Option<String> = None;
     let mut limit = DEFAULT_HISTORY_LIMIT;
     let mut keep_traces_days = None;
+    let mut volume: Option<String> = None;
+    let mut chime: Option<String> = None;
+    let mut force = false;
     let mut positional: Vec<String> = Vec::new();
 
     let mut index = 0;
@@ -378,6 +399,9 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
             }
             "--capture" => capture = Some(value("--capture")?),
             "--history" => history = Some(value("--history")?),
+            "--volume" => volume = Some(value("--volume")?),
+            "--chime" => chime = Some(value("--chime")?),
+            "--force" => force = true,
             "--pack" => pack = Some(value("--pack")?),
             "--limit" => {
                 limit = value("--limit")?
@@ -440,6 +464,23 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
             Command::Poke { frames, to }
         }
         "history" | "runs" => Command::History { limit, pack },
+        "settings" => Command::Settings {
+            volume: match volume {
+                Some(text) => Some(
+                    chargedeck_x1::ovonic::Volume::parse(&text)
+                        .ok_or_else(|| format!("{text:?} is not off, low, medium or high"))?,
+                ),
+                None => None,
+            },
+            chime: match chime {
+                Some(text) => Some(
+                    chargedeck_x1::ovonic::Chime::parse(&text)
+                        .ok_or_else(|| format!("{text:?} is not once or repeat"))?,
+                ),
+                None => None,
+            },
+            force,
+        },
         "packs" => Command::Packs,
         "pack" => Command::Pack {
             change: pack_change(&positional)?,

@@ -80,6 +80,9 @@ impl Command {
     pub const STOP: u8 = 0x45;
     /// Settings read.
     pub const SETTINGS: u8 = 0x46;
+
+    /// Write the settings back. The counterpart of [`Command::SETTINGS`].
+    pub const WRITE_SETTINGS: u8 = 0x47;
 }
 
 /// The password the app sends, which is a constant in its binary.
@@ -119,6 +122,16 @@ pub fn system_info() -> Vec<u8> {
 /// Ask one channel for its running status.
 pub fn status(channel: u8) -> Vec<u8> {
     build(Command::STATUS, &[channel])
+}
+
+/// Ask the charger for its settings.
+///
+/// Read only. The reply is held as raw bytes rather than decoded, because
+/// almost none of it has been identified yet and a field map invented from
+/// one capture would be a guess wearing the clothes of a measurement. See
+/// [`Settings`] for what writing these back would take.
+pub fn settings() -> Vec<u8> {
+    build(Command::SETTINGS, &[])
 }
 
 /// Whether a frame's checksum agrees with its contents.
@@ -253,6 +266,227 @@ pub struct SystemInfo {
     pub max_current_ma: u32,
     /// A second limit whose units are not yet pinned down. Reads 3000.
     pub limit_raw: u32,
+}
+
+/// How loud the charger's buzzer is.
+///
+/// One rather than nought is off, which is the vendor app's own numbering
+/// and not a transcription slip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Volume {
+    /// Silent.
+    Off,
+    /// Quiet.
+    Low,
+    /// Middling.
+    Medium,
+    /// Loud.
+    High,
+    /// A value the app has no name for.
+    Code(u8),
+}
+
+impl Volume {
+    /// From the byte on the wire.
+    pub fn from_byte(byte: u8) -> Self {
+        match byte {
+            1 => Volume::Off,
+            2 => Volume::Low,
+            3 => Volume::Medium,
+            4 => Volume::High,
+            other => Volume::Code(other),
+        }
+    }
+
+    /// The byte on the wire.
+    pub fn to_byte(self) -> u8 {
+        match self {
+            Volume::Off => 1,
+            Volume::Low => 2,
+            Volume::Medium => 3,
+            Volume::High => 4,
+            Volume::Code(byte) => byte,
+        }
+    }
+
+    /// Parse the spelling used on the command line.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.to_ascii_lowercase().as_str() {
+            "off" | "close" | "mute" | "silent" => Some(Volume::Off),
+            "low" => Some(Volume::Low),
+            "medium" | "middle" | "mid" => Some(Volume::Medium),
+            "high" => Some(Volume::High),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Volume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Volume::Off => write!(f, "off"),
+            Volume::Low => write!(f, "low"),
+            Volume::Medium => write!(f, "medium"),
+            Volume::High => write!(f, "high"),
+            Volume::Code(byte) => write!(f, "volume {byte:#04X}"),
+        }
+    }
+}
+
+/// What the charger does when a program finishes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Chime {
+    /// One sound, then quiet.
+    Once,
+    /// Keeps ringing until somebody attends to it.
+    Repeat,
+    /// A value the app has no name for.
+    Code(u8),
+}
+
+impl Chime {
+    /// From the decoded value, which is the wire byte less one.
+    pub fn from_value(value: u8) -> Self {
+        match value {
+            0 => Chime::Once,
+            1 => Chime::Repeat,
+            other => Chime::Code(other),
+        }
+    }
+
+    /// The decoded value.
+    pub fn to_value(self) -> u8 {
+        match self {
+            Chime::Once => 0,
+            Chime::Repeat => 1,
+            Chime::Code(value) => value,
+        }
+    }
+
+    /// Parse the spelling used on the command line.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.to_ascii_lowercase().as_str() {
+            "once" | "one" | "single" => Some(Chime::Once),
+            "repeat" | "repeatedly" | "ring" => Some(Chime::Repeat),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for Chime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Chime::Once => write!(f, "once"),
+            Chime::Repeat => write!(f, "repeatedly"),
+            Chime::Code(value) => write!(f, "chime {value:#04X}"),
+        }
+    }
+}
+
+/// How many bytes the settings payload holds.
+pub const SETTINGS_LEN: usize = 22;
+
+/// How many bytes the charger's name occupies inside it.
+pub const NAME_LEN: usize = 6;
+
+/// The charger's own settings.
+///
+/// The field names are the vendor app's, taken from its `DeviceGetSystemInfo`
+/// model and its `sendSetSystemParams` builder, so these are what the
+/// firmware calls them rather than what they looked like from outside.
+///
+/// Two of them carry quirks worth stating once. The buzzer volume counts from
+/// one, so silent is `1` and not `0`. The completion chime is stored one
+/// higher than its value, so the wire byte is the value plus one; this struct
+/// holds the decoded value and puts the offset back when encoding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// How loud the buzzer is.
+    pub volume: Volume,
+    /// Screen brightness, 1 to 3.
+    pub backlight: u8,
+    /// What it does when a program finishes.
+    pub chime: Chime,
+    /// Which language the screen is in.
+    pub language: u8,
+    /// What the charger calls itself. Six characters, `GD1000` here.
+    pub name: String,
+    /// The most the supply may be asked for, in watts.
+    pub input_max_power_w: u16,
+    /// The least input voltage it will run on, in millivolts.
+    pub input_min_voltage_mv: u16,
+    /// The safety timer, in seconds.
+    pub safety_time_s: u16,
+    /// Which languages the firmware carries.
+    pub language_types: u8,
+    /// Where trickle charging stops, as a percentage.
+    pub trickle_end_percent: u8,
+    /// The safety capacity limit, in milliamp hours.
+    pub safety_capacity_mah: u32,
+}
+
+impl Settings {
+    /// The twenty two bytes to send back.
+    ///
+    /// Exactly reverses [`parse_settings`], which the round trip test pins to
+    /// the one real reply on file. That matters more here than anywhere else
+    /// in this crate: this payload is written to a charger, and every field
+    /// not being changed has to go back byte for byte as it came.
+    pub fn encode(&self) -> [u8; SETTINGS_LEN] {
+        let mut out = [0u8; SETTINGS_LEN];
+        out[0] = self.volume.to_byte();
+        out[1] = self.backlight;
+        out[2] = self.chime.to_value().wrapping_add(1);
+        out[3] = self.language;
+
+        let name = self.name.as_bytes();
+        for (at, byte) in out[4..4 + NAME_LEN].iter_mut().enumerate() {
+            *byte = name.get(at).copied().unwrap_or(b' ');
+        }
+
+        out[10..12].copy_from_slice(&self.input_max_power_w.to_le_bytes());
+        out[12..14].copy_from_slice(&self.input_min_voltage_mv.to_le_bytes());
+        out[14..16].copy_from_slice(&self.safety_time_s.to_le_bytes());
+        out[16] = self.language_types;
+        out[17] = self.trickle_end_percent;
+        out[18..22].copy_from_slice(&self.safety_capacity_mah.to_le_bytes());
+        out
+    }
+}
+
+/// Parse a [`Command::SETTINGS`] reply.
+pub fn parse_settings(frame: &[u8]) -> Option<Settings> {
+    if frame.len() < OVERHEAD + SETTINGS_LEN || frame[0] != SYNC || frame[4] != Command::SETTINGS {
+        return None;
+    }
+    let raw: &[u8] = &frame[5..5 + SETTINGS_LEN];
+
+    Some(Settings {
+        volume: Volume::from_byte(raw[0]),
+        backlight: raw[1],
+        // The wire carries this one higher than the value it means.
+        chime: Chime::from_value(raw[2].wrapping_sub(1)),
+        language: raw[3],
+        name: String::from_utf8_lossy(&raw[4..4 + NAME_LEN])
+            .trim()
+            .to_string(),
+        input_max_power_w: u16::from_le_bytes([raw[10], raw[11]]),
+        input_min_voltage_mv: u16::from_le_bytes([raw[12], raw[13]]),
+        safety_time_s: u16::from_le_bytes([raw[14], raw[15]]),
+        language_types: raw[16],
+        trickle_end_percent: raw[17],
+        safety_capacity_mah: u32::from_le_bytes([raw[18], raw[19], raw[20], raw[21]]),
+    })
+}
+
+/// Write settings back to the charger.
+///
+/// Command `0x47`, the counterpart of the `0x46` that reads them. Takes a
+/// whole [`Settings`], because the charger takes a whole one: there is no way
+/// to send a single field, so changing one means reading the rest and handing
+/// them straight back.
+pub fn write_settings(settings: &Settings) -> Vec<u8> {
+    build(Command::WRITE_SETTINGS, &settings.encode())
 }
 
 /// Parse a [`Command::SYSTEM_INFO`] reply.
@@ -450,6 +684,120 @@ mod tests {
     const PASSWORD_REPLY: [u8; 8] = [0xA5, 0x20, 0x11, 0x02, 0x40, 0x01, 0x74, 0x00];
 
     /// The real system information reply.
+    /// The one settings reply on file, from
+    /// `captures/08-settings-and-unknown-commands.txt`, taken idle with no
+    /// packs on either channel.
+    const SETTINGS_REPLY: [u8; 29] = [
+        0xA5, 0x20, 0x11, 0x17, 0x46, 0x01, 0x01, 0x02, 0x01, 0x47, 0x44, 0x31, 0x30, 0x30, 0x30,
+        0x20, 0x03, 0x58, 0x1B, 0x20, 0x1C, 0x0A, 0x7F, 0x3F, 0x42, 0x0F, 0x00, 0xCA, 0x03,
+    ];
+
+    #[test]
+    fn the_settings_request_is_one_byte_of_command_and_nothing_else() {
+        assert_eq!(settings(), vec![0xA5, 0x11, 0x20, 0x01, 0x46, 0x78, 0x00]);
+        // Which is byte for byte what the vendor app sends.
+        assert!(checksum_ok(&settings()));
+    }
+
+    #[test]
+    fn the_settings_reply_decodes_to_the_fields_the_app_names() {
+        assert!(checksum_ok(&SETTINGS_REPLY));
+        let parsed = parse_settings(&SETTINGS_REPLY).expect("should parse");
+
+        assert_eq!(parsed.volume, Volume::Off);
+        assert_eq!(parsed.backlight, 1);
+        // The wire byte is 0x02 and the value it means is one less, which is
+        // the charger ringing until somebody comes.
+        assert_eq!(parsed.chime, Chime::Repeat);
+        assert_eq!(parsed.language, 1);
+        assert_eq!(parsed.name, "GD1000");
+        assert_eq!(parsed.input_max_power_w, 800);
+        assert_eq!(parsed.input_min_voltage_mv, 7_000);
+        assert_eq!(parsed.safety_time_s, 7_200);
+        assert_eq!(parsed.language_types, 10);
+        assert_eq!(parsed.trickle_end_percent, 127);
+        assert_eq!(parsed.safety_capacity_mah, 999_999);
+    }
+
+    #[test]
+    fn settings_survive_a_round_trip_byte_for_byte() {
+        // The test that matters, because this payload gets written to a
+        // charger. Everything not being changed has to go back exactly as it
+        // came, so decoding and re-encoding must be the identity.
+        let parsed = parse_settings(&SETTINGS_REPLY).expect("should parse");
+        assert_eq!(parsed.encode()[..], SETTINGS_REPLY[5..27]);
+    }
+
+    #[test]
+    fn changing_the_chime_moves_one_byte_and_no_others() {
+        let mut parsed = parse_settings(&SETTINGS_REPLY).expect("should parse");
+        let before = parsed.encode();
+        parsed.chime = Chime::Once;
+        let after = parsed.encode();
+
+        let moved: Vec<usize> = (0..SETTINGS_LEN)
+            .filter(|at| before[*at] != after[*at])
+            .collect();
+        assert_eq!(moved, vec![2], "only the completion chime byte");
+        assert_eq!(after[2], 1, "value 0 goes on the wire as 1");
+    }
+
+    #[test]
+    fn silencing_the_buzzer_moves_one_byte_and_no_others() {
+        let mut parsed = parse_settings(&SETTINGS_REPLY).expect("should parse");
+        parsed.volume = Volume::High;
+        let loud = parsed.encode();
+        parsed.volume = Volume::Off;
+        let quiet = parsed.encode();
+
+        let moved: Vec<usize> = (0..SETTINGS_LEN)
+            .filter(|at| loud[*at] != quiet[*at])
+            .collect();
+        assert_eq!(moved, vec![0]);
+        assert_eq!(quiet[0], 1, "silent counts as one, not nought");
+    }
+
+    #[test]
+    fn the_write_frame_is_the_read_command_plus_one() {
+        let parsed = parse_settings(&SETTINGS_REPLY).expect("should parse");
+        let frame = write_settings(&parsed);
+        assert_eq!(frame[0], SYNC);
+        assert_eq!(frame[1], APP);
+        assert_eq!(frame[2], CHARGER);
+        assert_eq!(frame[3], (SETTINGS_LEN + 1) as u8);
+        assert_eq!(frame[4], Command::WRITE_SETTINGS);
+        assert_eq!(&frame[5..5 + SETTINGS_LEN], &SETTINGS_REPLY[5..27]);
+        assert!(checksum_ok(&frame));
+    }
+
+    #[test]
+    fn a_name_shorter_than_the_field_is_padded_rather_than_truncating_it() {
+        let mut parsed = parse_settings(&SETTINGS_REPLY).expect("should parse");
+        parsed.name = "AB".to_string();
+        let encoded = parsed.encode();
+        assert_eq!(&encoded[4..10], b"AB    ");
+    }
+
+    #[test]
+    fn a_reply_to_something_else_is_not_a_settings_reply() {
+        assert_eq!(parse_settings(&SYSTEM_REPLY), None);
+        assert_eq!(parse_settings(&[]), None);
+        assert_eq!(parse_settings(&[0xA5, 0x20, 0x11, 0x01, 0x46]), None);
+    }
+
+    #[test]
+    fn the_spellings_a_person_would_type_are_accepted() {
+        assert_eq!(Volume::parse("off"), Some(Volume::Off));
+        assert_eq!(Volume::parse("MUTE"), Some(Volume::Off));
+        assert_eq!(Volume::parse("high"), Some(Volume::High));
+        assert_eq!(Volume::parse("loudest"), None);
+        assert_eq!(Chime::parse("once"), Some(Chime::Once));
+        assert_eq!(Chime::parse("repeat"), Some(Chime::Repeat));
+        assert_eq!(Chime::parse("sometimes"), None);
+        assert_eq!(Volume::Off.to_string(), "off");
+        assert_eq!(Chime::Repeat.to_string(), "repeatedly");
+    }
+
     const SYSTEM_REPLY: [u8; 25] = [
         0xA5, 0x20, 0x11, 0x13, 0x42, 0x02, 0x00, 0x03, 0x03, 0x00, 0x01, 0x00, 0x04, 0x02, 0x06,
         0xA6, 0x75, 0x30, 0x03, 0x80, 0x3E, 0xB8, 0x0B, 0x6A, 0x03,

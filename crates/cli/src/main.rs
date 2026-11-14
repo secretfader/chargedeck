@@ -163,6 +163,11 @@ async fn run(options: Options) -> Result<(), String> {
             history::show_sessions(&record(&options)?, *limit, pack.as_deref());
             Ok(())
         }
+        Command::Settings {
+            volume,
+            chime,
+            force,
+        } => charger_settings(&options, *volume, *chime, *force).await,
         Command::Packs => {
             history::show_packs(&record(&options)?);
             Ok(())
@@ -170,6 +175,111 @@ async fn run(options: Options) -> Result<(), String> {
         Command::Pack { change } => amend(&options, change),
         Command::Compact { keep_traces_days } => compact(&options, *keep_traces_days),
     }
+}
+
+/// Read the charger's settings, and change one if asked.
+///
+/// Reads first, always. The charger takes its settings as one block of
+/// twenty two bytes with no way to send a single field, so changing the
+/// buzzer means handing back the input voltage limit, the safety timer and
+/// the safety capacity alongside it. Those come from the charger moments
+/// earlier and go back untouched; nothing here is ever composed from
+/// defaults, because a default is a guess and these are limits on a machine
+/// charging lithium.
+async fn charger_settings(
+    options: &Options,
+    volume: Option<ovonic::Volume>,
+    chime: Option<ovonic::Chime>,
+    force: bool,
+) -> Result<(), String> {
+    let mut session = snapshot::Session::open(options).await?;
+    let outcome = settings_exchange(&mut session, volume, chime, force).await;
+    session.close().await;
+    outcome
+}
+
+/// The part that talks, with the link already open.
+async fn settings_exchange(
+    session: &mut snapshot::Session,
+    volume: Option<ovonic::Volume>,
+    chime: Option<ovonic::Chime>,
+    force: bool,
+) -> Result<(), String> {
+    let before = ask_settings(session).await?;
+    report::settings(&before);
+
+    let mut after = before.clone();
+    if let Some(volume) = volume {
+        after.volume = volume;
+    }
+    if let Some(chime) = chime {
+        after.chime = chime;
+    }
+    if after == before {
+        if volume.is_some() || chime.is_some() {
+            println!();
+            println!("Already set that way. Nothing sent.");
+        }
+        return Ok(());
+    }
+
+    // Writing settings to a charger that is mid programme is not something to
+    // do casually, whatever the field being changed is called.
+    if !force {
+        let busy: Vec<String> = session
+            .poll()
+            .await?
+            .channels
+            .iter()
+            .filter(|channel| {
+                channel.activity != telemetry::Activity::Idle
+                    && channel.activity != telemetry::Activity::Unknown
+            })
+            .map(|channel| format!("{} is {}", channel.label(), channel.activity))
+            .collect();
+        if !busy.is_empty() {
+            return Err(format!(
+                "not writing settings while the charger is working ({}). \
+                 Wait for it to finish, or pass --force.",
+                busy.join(", ")
+            ));
+        }
+    }
+
+    println!();
+    println!("Sending the whole block back with that one change.");
+    session
+        .ask(&ovonic::write_settings(&after), HANDSHAKE_WAIT)
+        .await?;
+
+    // Read it back rather than trusting the write. The charger does not
+    // acknowledge this command in any way that has been identified, so the
+    // only honest confirmation is asking again.
+    let confirmed = ask_settings(session).await?;
+    println!();
+    if confirmed == after {
+        println!("Confirmed by reading it back:");
+        report::settings(&confirmed);
+        Ok(())
+    } else {
+        println!("The charger now reports:");
+        report::settings(&confirmed);
+        Err("the charger did not take the change".to_string())
+    }
+}
+
+/// Ask for the settings and wait for the reply.
+async fn ask_settings(session: &mut snapshot::Session) -> Result<ovonic::Settings, String> {
+    let replies = session.ask(&ovonic::settings(), HANDSHAKE_WAIT).await?;
+    replies
+        .iter()
+        .find_map(|frame| ovonic::parse_settings(frame))
+        .ok_or_else(|| {
+            format!(
+                "the charger answered {} frame(s), none of them a settings reply",
+                replies.len()
+            )
+        })
 }
 
 /// Which state file the record sits beside, for a command run by hand.
