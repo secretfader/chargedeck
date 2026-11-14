@@ -479,6 +479,32 @@ pub fn parse_settings(frame: &[u8]) -> Option<Settings> {
     })
 }
 
+/// What the charger said about a settings write.
+///
+/// The reply is `A5 20 11 02 47 <code> ...`, one byte in the same slot the
+/// password reply uses for its verdict. `01` is the accepted code there, so
+/// it is taken as accepted here too. Anything else is a refusal, and the
+/// code is kept rather than flattened, because the only one seen so far is
+/// `03` and nothing yet explains it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteOutcome {
+    /// The charger took it.
+    Accepted,
+    /// The charger refused, with this code.
+    Refused(u8),
+}
+
+/// Parse the reply to a settings write.
+pub fn parse_write_reply(frame: &[u8]) -> Option<WriteOutcome> {
+    if frame.len() < OVERHEAD + 1 || frame[0] != SYNC || frame[4] != Command::WRITE_SETTINGS {
+        return None;
+    }
+    Some(match frame[5] {
+        1 => WriteOutcome::Accepted,
+        code => WriteOutcome::Refused(code),
+    })
+}
+
 /// Write settings back to the charger.
 ///
 /// Command `0x47`, the counterpart of the `0x46` that reads them. Takes a
@@ -783,6 +809,25 @@ mod tests {
         assert_eq!(parse_settings(&SYSTEM_REPLY), None);
         assert_eq!(parse_settings(&[]), None);
         assert_eq!(parse_settings(&[0xA5, 0x20, 0x11, 0x01, 0x46]), None);
+    }
+
+    #[test]
+    fn the_reply_to_a_write_is_read_as_a_verdict() {
+        // Taken from the charger on 2026-11-14, refusing a write whose
+        // payload was the bytes it had itself just reported.
+        let refused = [0xA5, 0x20, 0x11, 0x02, 0x47, 0x03, 0x7D, 0x00];
+        assert_eq!(
+            parse_write_reply(&refused),
+            Some(WriteOutcome::Refused(0x03))
+        );
+
+        let mut accepted = refused;
+        accepted[5] = 0x01;
+        assert_eq!(parse_write_reply(&accepted), Some(WriteOutcome::Accepted));
+
+        // A reply to something else is not a verdict on this.
+        assert_eq!(parse_write_reply(&SETTINGS_REPLY), None);
+        assert_eq!(parse_write_reply(&[]), None);
     }
 
     #[test]

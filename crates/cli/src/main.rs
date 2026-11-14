@@ -257,9 +257,23 @@ async fn settings_exchange(
 
     println!();
     println!("Sending the whole block back with that one change.");
-    session
+    let replies = session
         .ask(&ovonic::write_settings(&after), HANDSHAKE_WAIT)
         .await?;
+
+    // The charger answers with a verdict. Say what it was, because "it did
+    // not work" and "it refused with code 3" are different amounts of help
+    // to whoever reads this next.
+    let verdict = replies
+        .iter()
+        .find_map(|frame| ovonic::parse_write_reply(frame));
+    if let Some(ovonic::WriteOutcome::Refused(code)) = verdict {
+        return Err(format!(
+            "the charger refused the write with code {code:#04X}. It does this \
+             even when handed back the bytes it had just reported, so it is \
+             not the values being sent. See X1-22 in docs/unknowns.md."
+        ));
+    }
 
     // Read it back rather than trusting the write. The charger does not
     // acknowledge this command in any way that has been identified, so the

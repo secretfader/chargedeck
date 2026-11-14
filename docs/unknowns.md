@@ -68,10 +68,24 @@ The state at the time was channel A holding a finished charge, reporting
 settings screen sends nothing but `0x46` and `0x47`, with no unlock or mode
 command before either, so there is no missing step to copy.
 
-What would settle it: take the pack off, so both channels read `idle` rather
-than one of them holding a completed task, and try the same write again. If
-that is accepted then `03` means "a channel has a task to clear", and the
-`settings` command should say so rather than reporting a bare refusal.
+Ruled out so far:
+
+- **A channel holding a finished task.** Tried with the pack removed and both
+  channels reading `idle`. Refused identically.
+- **The payload.** Writing back the exact bytes the charger had just reported
+  is refused the same way.
+- **A missing unlock.** The vendor app's settings screen sends `0x46` and
+  `0x47` and nothing else.
+- **The frame being too long for one write.** At 29 bytes this is the first
+  frame longer than the 20 a default ATT MTU carries, which looked promising.
+  It is not that: the charger parses the single write well enough to reply
+  `47 03`, so it received the whole thing. Splitting it across two writes got
+  no reply at all, which is worse.
+
+What would settle it: change the completion sound from the phone app or the
+charger's own screen while the agent is stopped, then read `0x46` before and
+after. That shows the value the firmware actually expects, and whether the
+vendor app can write these at all or only reads them.
 
 **X1-20. What is in the `0x46` reply?** All of it, now. Eleven fields in
 twenty two bytes, and `0x47` writes them back. The field map is in
