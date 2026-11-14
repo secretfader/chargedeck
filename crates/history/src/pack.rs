@@ -175,7 +175,20 @@ impl PackBook {
     /// Returns the identifier, and whether a pack had to be invented. The
     /// caller wants to know, because a new pack is worth writing to the file
     /// and worth mentioning, where a match is routine.
-    pub fn assign(&mut self, fingerprint: &Fingerprint, at: i64) -> Option<(String, bool)> {
+    ///
+    /// `in_use` names packs that are on the charger right now, on some other
+    /// channel. They are excluded, because one battery cannot be in two
+    /// sockets at once. That single rule does most of the work of telling
+    /// identical packs apart: charge two 6S packs side by side and the second
+    /// channel is forced to conclude it is holding a different battery, which
+    /// it is. Without it both channels land on one pack and its cycle count
+    /// counts two batteries' worth of wear.
+    pub fn assign(
+        &mut self,
+        fingerprint: &Fingerprint,
+        at: i64,
+        in_use: &[String],
+    ) -> Option<(String, bool)> {
         if !fingerprint.is_real() {
             return None;
         }
@@ -184,6 +197,7 @@ impl PackBook {
             .packs
             .iter()
             .filter(|pack| !pack.retired && &pack.fingerprint == fingerprint)
+            .filter(|pack| !in_use.iter().any(|busy| busy == &pack.id))
             .max_by_key(|pack| pack.last_seen)
             .map(|pack| pack.id.clone());
 
@@ -235,7 +249,7 @@ mod tests {
     #[test]
     fn the_first_run_of_a_shape_invents_a_pack() {
         let mut book = PackBook::new();
-        let (id, fresh) = book.assign(&lihv6(), 1_000).unwrap();
+        let (id, fresh) = book.assign(&lihv6(), 1_000, &[]).unwrap();
         assert_eq!(id, "lihv-6s");
         assert!(fresh);
         assert_eq!(book.get(&id).unwrap().name, "6S LiHV");
@@ -244,8 +258,8 @@ mod tests {
     #[test]
     fn the_second_run_of_a_shape_finds_the_same_pack() {
         let mut book = PackBook::new();
-        let (first, _) = book.assign(&lihv6(), 1_000).unwrap();
-        let (second, fresh) = book.assign(&lihv6(), 2_000).unwrap();
+        let (first, _) = book.assign(&lihv6(), 1_000, &[]).unwrap();
+        let (second, fresh) = book.assign(&lihv6(), 2_000, &[]).unwrap();
         assert_eq!(first, second);
         assert!(!fresh);
         assert_eq!(book.all().len(), 1);
@@ -263,7 +277,7 @@ mod tests {
             last_seen: 9_000,
             ..Pack::new("lihv-6s-2".into(), lihv6(), 2_000)
         });
-        let (id, fresh) = book.assign(&lihv6(), 10_000).unwrap();
+        let (id, fresh) = book.assign(&lihv6(), 10_000, &[]).unwrap();
         assert_eq!(id, "lihv-6s-2");
         assert!(!fresh);
     }
@@ -276,16 +290,47 @@ mod tests {
             last_seen: 9_000,
             ..Pack::new("lihv-6s".into(), lihv6(), 1_000)
         });
-        let (id, fresh) = book.assign(&lihv6(), 10_000).unwrap();
+        let (id, fresh) = book.assign(&lihv6(), 10_000, &[]).unwrap();
         assert_eq!(id, "lihv-6s-2");
         assert!(fresh);
     }
 
     #[test]
+    fn two_packs_charging_at_once_cannot_be_the_same_battery() {
+        // Channel A took the known pack. Channel B has an identical one on
+        // it, and the only thing that proves they are different batteries is
+        // that both are on the charger at the same moment.
+        let mut book = PackBook::new();
+        let (first, _) = book.assign(&lihv6(), 1_000, &[]).unwrap();
+        let (second, fresh) = book
+            .assign(&lihv6(), 1_010, std::slice::from_ref(&first))
+            .unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(second, "lihv-6s-2");
+        assert!(fresh);
+        assert_eq!(book.all().len(), 2);
+    }
+
+    #[test]
+    fn a_pack_moved_from_one_socket_to_the_other_is_still_the_same_pack() {
+        // The first run has finished, so nothing is in use and there is no
+        // reason to invent a second battery.
+        let mut book = PackBook::new();
+        let (first, _) = book.assign(&lihv6(), 1_000, &[]).unwrap();
+        let (second, fresh) = book.assign(&lihv6(), 5_000, &[]).unwrap();
+        assert_eq!(first, second);
+        assert!(!fresh);
+        assert_eq!(book.all().len(), 1);
+    }
+
+    #[test]
     fn a_different_shape_is_a_different_pack() {
         let mut book = PackBook::new();
-        book.assign(&lihv6(), 1_000).unwrap();
-        let (id, fresh) = book.assign(&Fingerprint::new("LiPo", 4), 2_000).unwrap();
+        book.assign(&lihv6(), 1_000, &[]).unwrap();
+        let (id, fresh) = book
+            .assign(&Fingerprint::new("LiPo", 4), 2_000, &[])
+            .unwrap();
         assert_eq!(id, "lipo-4s");
         assert!(fresh);
         assert_eq!(book.all().len(), 2);
@@ -294,7 +339,10 @@ mod tests {
     #[test]
     fn an_empty_socket_is_not_a_pack() {
         let mut book = PackBook::new();
-        assert_eq!(book.assign(&Fingerprint::new("unknown", 0), 1_000), None);
+        assert_eq!(
+            book.assign(&Fingerprint::new("unknown", 0), 1_000, &[]),
+            None
+        );
         assert!(book.all().is_empty());
     }
 }

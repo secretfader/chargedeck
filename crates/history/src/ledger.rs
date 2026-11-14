@@ -182,9 +182,17 @@ impl Ledger {
         let mut settled = Vec::with_capacity(changes.len());
         for mut change in changes {
             if change.session.pack.is_none() && change.session.fingerprint.is_real() {
-                if let Some((id, fresh)) = self
-                    .book
-                    .assign(&change.session.fingerprint, change.session.started)
+                // Whatever is on the other channel right now cannot also be
+                // on this one.
+                let in_use: Vec<String> = self
+                    .recorder
+                    .in_progress()
+                    .filter(|open| open.channel != change.session.channel)
+                    .filter_map(|open| open.pack.clone())
+                    .collect();
+                if let Some((id, fresh)) =
+                    self.book
+                        .assign(&change.session.fingerprint, change.session.started, &in_use)
                 {
                     change.session.pack = Some(id.clone());
                     // The recorder holds its own copy of a run in progress,
@@ -832,6 +840,62 @@ mod tests {
         // And it survives a restart.
         drop(ledger);
         assert_eq!(scratch.open().rollup().packs.len(), 2);
+    }
+
+    #[test]
+    fn two_identical_packs_charging_at_once_are_told_apart() {
+        // The case that exposed this: two 6S LiHV packs, one on each channel,
+        // charging together. They are identical on the wire, so nothing but
+        // the fact that both are on the charger says they are two batteries.
+        let scratch = Scratch::new("both-channels");
+        let mut ledger = scratch.open();
+
+        for step in 0..10u32 {
+            let at = 1_000 + i64::from(step) * 60;
+            let soc = 20 + u8::try_from(step * 2).unwrap();
+            ledger
+                .observe(&charging(at, step * 60, soc, step * 25))
+                .unwrap();
+
+            let mut other = charging(at, step * 60, 90 + u8::try_from(step).unwrap(), step * 10);
+            other.channel = 2;
+            ledger.observe(&other).unwrap();
+        }
+
+        let first = ledger.in_progress(1).unwrap().pack.clone();
+        let second = ledger.in_progress(2).unwrap().pack.clone();
+        assert!(first.is_some() && second.is_some());
+        assert_ne!(first, second, "one battery cannot be in both sockets");
+        assert_eq!(ledger.packs().all().len(), 2);
+    }
+
+    #[test]
+    fn a_pack_carried_from_one_socket_to_the_other_stays_one_pack() {
+        let scratch = Scratch::new("carried");
+        let mut ledger = scratch.open();
+        charge_into(&mut ledger, 1_000);
+
+        // Same shape, later, on the other channel, with nothing else running.
+        for step in 0..5u32 {
+            let mut later = charging(
+                500_000 + i64::from(step) * 60,
+                step * 60,
+                30 + u8::try_from(step).unwrap(),
+                step * 25,
+            );
+            later.channel = 2;
+            ledger.observe(&later).unwrap();
+        }
+
+        assert_eq!(
+            ledger.packs().all().len(),
+            1,
+            "no reason to invent a second"
+        );
+        assert_eq!(
+            ledger.in_progress(2).unwrap().pack.as_deref(),
+            Some("lihv-6s")
+        );
     }
 
     #[test]
