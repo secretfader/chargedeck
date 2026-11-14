@@ -68,6 +68,15 @@ final class AgentController: ObservableObject {
     private var process: Process?
     private var watcher: DispatchSourceFileSystemObject?
     private var poll: Timer?
+    /// Whether the agent is meant to be running.
+    ///
+    /// Not the same question as whether it is. This is what the owner asked
+    /// for; `running` is what is true. The gap between them is an agent that
+    /// died, which is the one case worth acting on.
+    private var shouldRun = false
+    /// When the agent was last started, so a crash cannot be restarted in a
+    /// tight loop.
+    private var lastStart: Date?
 
     init() {
         let defaults = UserDefaults.standard
@@ -82,6 +91,7 @@ final class AgentController: ObservableObject {
         health = SharedStore.loadHealth()
         watch()
         pollState()
+        syncLoginItem()
         if autoStart { start() }
     }
 
@@ -97,7 +107,10 @@ final class AgentController: ObservableObject {
     /// open, which is exactly when somebody is looking at it.
     private func pollState() {
         let timer = Timer(timeInterval: 5, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.reload() }
+            Task { @MainActor in
+                self?.reload()
+                self?.superviseAgent()
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         poll = timer
@@ -108,12 +121,19 @@ final class AgentController: ObservableObject {
         SharedStore.stateURL?.path ?? "(no app group container)"
     }
 
-    /// Whether the app is set to open at login.
+    /// Where the owner's answer about opening at login is kept.
+    private static let loginKey = "opensAtLogin"
+
+    /// Whether the app is currently registered to open at login.
+    ///
+    /// Asked of the system rather than of the preference, because the system
+    /// is the one that decides and the two can disagree.
     var opensAtLogin: Bool {
         SMAppService.mainApp.status == .enabled
     }
 
     func setOpensAtLogin(_ wanted: Bool) {
+        UserDefaults.standard.set(wanted, forKey: Self.loginKey)
         do {
             if wanted {
                 try SMAppService.mainApp.register()
@@ -123,6 +143,31 @@ final class AgentController: ObservableObject {
             objectWillChange.send()
         } catch {
             lastLine = "could not change the login item: \(error.localizedDescription)"
+        }
+    }
+
+    /// Make the login item match what the owner asked for, at every launch.
+    ///
+    /// Not only when the switch is used, because the registration does not
+    /// survive the app being replaced. Installing deletes the bundle and
+    /// writes a new one, so a registration made against the old bundle is
+    /// left pointing at something that is no longer there, and the app
+    /// quietly stops opening at login. Re-asserting it on each launch costs
+    /// nothing when it is already right.
+    ///
+    /// The default is on. A charger logger that stops the moment the machine
+    /// reboots has lost exactly the charges nobody was watching, which is a
+    /// whole night of them after an overnight update.
+    private func syncLoginItem() {
+        let defaults = UserDefaults.standard
+        let wanted = defaults.object(forKey: Self.loginKey) as? Bool ?? true
+        defaults.set(wanted, forKey: Self.loginKey)
+        // An explicit no is respected. Only absence means "not asked yet".
+        guard wanted, SMAppService.mainApp.status != .enabled else { return }
+        do {
+            try SMAppService.mainApp.register()
+        } catch {
+            lastLine = "could not set up opening at login: \(error.localizedDescription)"
         }
     }
 
@@ -190,12 +235,33 @@ final class AgentController: ObservableObject {
             try task.run()
             process = task
             running = true
+            shouldRun = true
+            lastStart = Date()
         } catch {
             lastLine = "could not start the agent: \(error.localizedDescription)"
         }
     }
 
+    /// Start the agent again if it has died and was meant to be running.
+    ///
+    /// The agent is a separate process and it can go: killed, crashed, or
+    /// stopped by something else. Nothing noticed before, so the widget went
+    /// on showing the last reading until it aged into "stale", and a charge
+    /// running through that window was never recorded. Checking costs one
+    /// comparison on a timer that already runs.
+    ///
+    /// An agent stopped on purpose stays stopped, which is what `shouldRun`
+    /// is for, and a restart is not attempted twice inside half a minute, so
+    /// an agent that cannot start does not spin.
+    private func superviseAgent() {
+        guard shouldRun, !running else { return }
+        if let lastStart, Date().timeIntervalSince(lastStart) < 30 { return }
+        lastLine = "the agent stopped on its own, starting it again"
+        start()
+    }
+
     func stop() {
+        shouldRun = false
         if let pipe = process?.standardOutput as? Pipe {
             pipe.fileHandleForReading.readabilityHandler = nil
         }

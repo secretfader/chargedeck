@@ -95,6 +95,11 @@ The fix is to back the flag with `@AppStorage`, which SwiftUI may write to
 without side effects. Settled 2026-11-13 by `sample`, and confirmed by the
 process dropping from 100% to 0.0% CPU.
 
+With the run loop running, supervising the agent works and is now done: a
+timer notices an agent that has died and starts it again, which was the thing
+abandoned as impossible while this bug was live. Verified by killing the agent
+and watching it come back within five seconds.
+
 A second busy loop was closed at the same time, before it could be hit: a
 `FileHandle.readabilityHandler` left in place after the far end closes is
 called again immediately and forever. It now clears itself on end of file.
