@@ -16,6 +16,15 @@ session is a stretch over which that number only goes forwards.
 Nothing else works. Wall clock timing cannot tell a dropped Bluetooth link
 from a finished charge, and it cannot tell a restarted agent from a new run.
 
+That start time is matched with a few seconds of slack rather than exactly.
+Both clocks tick independently, so the subtraction wobbles by a second, and
+demanding an exact match minted a second identity for a run already under
+way: one charge was recorded twice, once properly with its whole curve and
+once as a two sample stub claiming to have gone from nought to a hundred per
+cent, and the pack was credited with both. The slack is far wider than the
+jitter and far narrower than any real gap between runs, since a pack cannot
+be taken off, reseated and restarted inside it.
+
 The same clock is what makes a run recoverable. A run is identified by its
 channel and the moment the charger says it began, so a reading arriving after
 a run was wrongly written off derives the very same identity. That is proof
@@ -178,6 +187,7 @@ chargedeck pack rate <id> <mah>       what the label says it holds
 chargedeck pack add <chem> <cells> <name>
                                       a second pack of a shape already known
 chargedeck pack move <run> <pack>     correct a run that landed on the wrong one
+chargedeck forget <run>               remove a run that should not be there
 chargedeck pack retire <id>           out of service, history kept
 chargedeck compact [--keep-traces n]  fold the duplicate lines away
 ```

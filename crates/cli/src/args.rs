@@ -97,6 +97,11 @@ pub enum Command {
         /// Which change.
         change: PackChange,
     },
+    /// Remove a run from the record for good.
+    Forget {
+        /// Which run.
+        session: String,
+    },
     /// Rewrite the record with one line per run.
     Compact {
         /// Keep the minute by minute trace of runs this many days old.
@@ -269,6 +274,7 @@ THE RECORD:
                               Add a second pack of a shape already known, so
                               two identical batteries can be told apart.
     pack move <run> <pack>    Say a run belonged to a different pack.
+    forget <run>          Remove a run from the record for good.
     compact               Rewrite the record with one line per run.
 
 OPTIONS:
@@ -484,6 +490,12 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
         "packs" => Command::Packs,
         "pack" => Command::Pack {
             change: pack_change(&positional)?,
+        },
+        "forget" => Command::Forget {
+            session: positional
+                .first()
+                .cloned()
+                .ok_or_else(|| "forget needs a run to remove".to_string())?,
         },
         "compact" => Command::Compact { keep_traces_days },
         other => return Err(format!("{other} is not a command")),

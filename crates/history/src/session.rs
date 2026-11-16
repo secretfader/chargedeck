@@ -45,6 +45,22 @@ const SILENCE_S: i64 = 3_600;
 /// How many closed runs per channel stay eligible to be taken back.
 const ADOPTABLE: usize = 4;
 
+/// How far two derived start times may differ and still be the same run.
+///
+/// A run is identified by the moment the charger's clock says it began,
+/// worked out as the time of a reading less that clock. Both clocks tick
+/// independently, so that subtraction jitters by a second either way, and
+/// requiring an exact match minted a second identity for a run already under
+/// way. It happened: one 27 mAh charge was recorded twice, once properly
+/// with its whole curve and once as a two sample stub claiming to have run
+/// from nought to a hundred per cent, with the two start times one second
+/// apart. Both counted, so the pack was credited with twice the charge.
+///
+/// Five seconds is far wider than the jitter and far narrower than any real
+/// gap between runs, since a pack taken off and put back on cannot be
+/// reseated and restarted inside it.
+const START_TOLERANCE_S: i64 = 5;
+
 /// The state of charge above which a tapering current means a finished charge.
 ///
 /// Ninety seven rather than a hundred. The charger's own percentage reaches
@@ -549,11 +565,12 @@ impl Recorder {
     /// the same channel is a reading from that same run, whatever happened in
     /// between.
     fn adopt(&mut self, reading: &Reading, kind: Option<Kind>) -> Option<usize> {
-        let (id, _) = Self::identity(reading);
-        let found = self
-            .recent
-            .iter()
-            .position(|session| session.id == id && kind.is_none_or(|kind| session.kind == kind))?;
+        let (_, started) = Self::identity(reading);
+        let found = self.recent.iter().position(|session| {
+            session.channel == reading.channel
+                && kind.is_none_or(|kind| session.kind == kind)
+                && (session.started - started).abs() <= START_TOLERANCE_S
+        })?;
 
         let mut session = self.recent.remove(found);
         session.ended = None;
@@ -1028,6 +1045,50 @@ mod tests {
         assert_eq!(finished[0].end_soc, Some(100));
         assert_eq!(finished[0].charge_mah, Some(1_000));
         assert_eq!(finished[0].start_soc, Some(20), "with its beginning intact");
+    }
+
+    #[test]
+    fn a_second_of_clock_jitter_does_not_mint_a_second_run() {
+        // The charger's clock and the wall clock tick independently, so the
+        // derived start time wobbles by a second. It must not become a
+        // different run: that recorded one charge twice, once properly and
+        // once as a stub, and credited the pack with both.
+        let readings = full_charge(1_000);
+        let mut recorder = Recorder::new();
+        for reading in &readings[..10] {
+            recorder.observe(reading);
+        }
+        let id = recorder.on_channel(1).unwrap().id.clone();
+        recorder.tick(1_000 + 10_000);
+
+        // Back again, with the charger's clock one second behind where the
+        // wall clock would put it.
+        let mut jittered = readings[10].clone();
+        jittered.at += 1;
+        let changes = recorder.observe(&jittered);
+
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].session.id, id, "the same run, not a new one");
+        assert_eq!(
+            changes[0].session.start_soc,
+            Some(20),
+            "and it kept what it had already recorded"
+        );
+    }
+
+    #[test]
+    fn jitter_the_other_way_is_also_the_same_run() {
+        let readings = full_charge(1_000);
+        let mut recorder = Recorder::new();
+        for reading in &readings[..10] {
+            recorder.observe(reading);
+        }
+        let id = recorder.on_channel(1).unwrap().id.clone();
+        recorder.tick(1_000 + 10_000);
+
+        let mut jittered = readings[10].clone();
+        jittered.at -= 2;
+        assert_eq!(recorder.observe(&jittered)[0].session.id, id);
     }
 
     #[test]

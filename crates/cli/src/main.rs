@@ -173,6 +173,19 @@ async fn run(options: Options) -> Result<(), String> {
             Ok(())
         }
         Command::Pack { change } => amend(&options, change),
+        Command::Forget { session } => {
+            let mut ledger = record(&options)?;
+            let gone = ledger
+                .session(session)
+                .map(|held| format!("{} on channel {}", held.kind, held.channel));
+            ledger.forget(session).map_err(|error| error.to_string())?;
+            println!(
+                "Removed {session}{}.",
+                gone.map(|what| format!(" ({what})")).unwrap_or_default()
+            );
+            refresh_metrics(&options, &ledger);
+            Ok(())
+        }
         Command::Compact { keep_traces_days } => compact(&options, *keep_traces_days),
     }
 }

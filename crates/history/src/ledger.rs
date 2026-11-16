@@ -375,6 +375,19 @@ impl Ledger {
         self.append("sessions.jsonl", &copy)
     }
 
+    /// Remove a run from the record for good.
+    ///
+    /// For the case where a run should never have been recorded at all,
+    /// rather than merely landing on the wrong pack. The store is append
+    /// only and a line cannot be unwritten, so this rewrites the file
+    /// without it, which is what [`Ledger::compact`] already does.
+    pub fn forget(&mut self, id: &str) -> Result<(), Error> {
+        if self.sessions.remove(id).is_none() {
+            return Err(Error::NoSuchSession { id: id.to_string() });
+        }
+        self.compact(None).map(|_| ())
+    }
+
     /// Add a pack by hand, so an identical twin can be told apart.
     pub fn add_pack(
         &mut self,
@@ -930,6 +943,31 @@ mod tests {
             ledger.in_progress(2).unwrap().pack.as_deref(),
             Some("lihv-6s")
         );
+    }
+
+    #[test]
+    fn a_run_can_be_removed_for_good() {
+        let scratch = Scratch::new("forget");
+        let mut ledger = scratch.open();
+        charge_into(&mut ledger, 1_000);
+        charge_into(&mut ledger, 100_000);
+        assert_eq!(ledger.sessions().len(), 2);
+
+        let doomed = ledger.sessions()[0].id.clone();
+        ledger.forget(&doomed).unwrap();
+        assert_eq!(ledger.sessions().len(), 1);
+        assert!(ledger.session(&doomed).is_none());
+
+        // And it is gone from the file, not merely from memory.
+        let reopened = scratch.open();
+        assert_eq!(reopened.sessions().len(), 1);
+        assert!(reopened.session(&doomed).is_none());
+        assert_eq!(reopened.rollup().packs[0].charges, 1);
+
+        assert!(matches!(
+            ledger.forget("never-existed"),
+            Err(Error::NoSuchSession { .. })
+        ));
     }
 
     #[test]
