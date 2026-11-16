@@ -310,7 +310,30 @@ final class AgentController: ObservableObject {
     /// watcher below cannot be relied on. Reading a small JSON file is cheap
     /// and certain, and certain beats clever here.
     func reload() {
+        let before = AgentController.headline(state)
         state = SharedStore.load()
+        // Push the widget forward when something actually changed, rather
+        // than on every poll. A channel starting is news the widget should
+        // not sit on for its own timeline interval, which is a minute; a
+        // current that moved by a milliamp is not, and nudging on that would
+        // spend the reload budget WidgetKit allows for no visible gain.
+        //
+        // This is deliberately belt and braces alongside the file watcher.
+        // The agent replaces the state file rather than writing in place, so
+        // the watcher has to re-arm on every update, and a widget that
+        // freezes the first time that path breaks is worse than one nudged
+        // twice.
+        if before != AgentController.headline(state) {
+            WidgetCenter.shared.reloadTimelines(ofKind: "ChargedeckWidget")
+        }
+    }
+
+    /// What each channel is doing, reduced to what a widget would redraw for.
+    private static func headline(_ state: ChargerState?) -> [String] {
+        guard let state else { return [] }
+        return state.channels
+            .map { "\($0.index):\($0.activity):\($0.cells > 0)" }
+            .sorted()
     }
 
     /// Re-read the computed health figures.

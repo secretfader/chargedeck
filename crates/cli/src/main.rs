@@ -980,6 +980,9 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
     // must be polled often to keep the link, and nothing downstream benefits
     // from the file churning that fast.
     let mut last_write: Option<Instant> = None;
+    // What the last written reading said each channel was doing, so that a
+    // change can be told from the numbers merely moving.
+    let mut last_shape: Option<Vec<(u8, String, bool)>> = None;
 
     loop {
         let outcome = read_once(options, &mut held).await;
@@ -1014,13 +1017,27 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
                     None => Vec::new(),
                 };
 
-                if last_write.is_none_or(|at| at.elapsed() >= options.every) {
+                // News goes out at once; numbers wait for the interval.
+                //
+                // While anything is charging the link is held and polled
+                // every few seconds, so a channel starting is known almost
+                // immediately. Throttling every write to the sampling
+                // interval meant sitting on that for up to a minute, and a
+                // pack put on the second channel simply did not appear.
+                // The throttle exists to stop the file churning during a
+                // steady charge, which it still does: what changes here is
+                // that a channel starting, stopping or finishing is not
+                // treated as churn.
+                let shape = headline(sample);
+                let news = last_shape.as_ref() != Some(&shape);
+                if news || last_write.is_none_or(|at| at.elapsed() >= options.every) {
                     // Being unable to write is fatal, unlike being unable to
                     // read the charger. Nothing downstream would ever see
                     // anything again, so carrying on would be pretending to
                     // work.
                     snapshot::write_atomically(out, &snapshot::to_json(sample, None, &live))?;
                     last_write = Some(Instant::now());
+                    last_shape = Some(shape);
                 }
             }
             Err(error) => {
@@ -1110,6 +1127,27 @@ async fn stop_requested() {
     {
         tokio::signal::ctrl_c().await.ok();
     }
+}
+
+/// What each channel is doing, reduced to what a widget would redraw for.
+///
+/// The activity and whether a pack is present. Deliberately not the
+/// measurements: a current that moved by a milliamp is not news, and treating
+/// it as news would defeat the throttle entirely during a charge.
+fn headline(sample: &snapshot::Sample) -> Vec<(u8, String, bool)> {
+    let mut shape: Vec<(u8, String, bool)> = sample
+        .channels
+        .iter()
+        .map(|channel| {
+            (
+                channel.index,
+                channel.activity.to_string(),
+                channel.cells() > 0,
+            )
+        })
+        .collect();
+    shape.sort();
+    shape
 }
 
 /// Put a reading into the record, and get back what it knows about now.
@@ -1595,4 +1633,77 @@ async fn poke(options: &Options, frames: &[Vec<u8>], to: Option<&str>) -> Result
         count => println!("{count} notification(s) came back."),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chargedeck_x1::telemetry::{Activity, Channel, Chemistry};
+
+    fn sample(channels: Vec<Channel>) -> snapshot::Sample {
+        snapshot::Sample {
+            channels,
+            ..snapshot::Sample::default()
+        }
+    }
+
+    fn charging(index: u8, soc: u8, current: i32) -> Channel {
+        Channel {
+            index,
+            activity: Activity::Charging,
+            chemistry: Chemistry::LiHV,
+            cells_mv: vec![3_800; 6],
+            soc_percent: Some(soc),
+            current_ma: Some(current),
+            ..Channel::default()
+        }
+    }
+
+    #[test]
+    fn a_channel_starting_is_news() {
+        // The case that prompted this: one pack already charging, a second
+        // put on, and the widget not showing it for a minute.
+        let one = sample(vec![charging(1, 50, 2_000)]);
+        let two = sample(vec![charging(1, 50, 2_000), charging(2, 67, 2_500)]);
+        assert_ne!(headline(&one), headline(&two));
+    }
+
+    #[test]
+    fn a_channel_finishing_is_news() {
+        let working = sample(vec![charging(1, 99, 400)]);
+        let done = sample(vec![Channel {
+            activity: Activity::Done,
+            ..charging(1, 100, 0)
+        }]);
+        assert_ne!(headline(&working), headline(&done));
+    }
+
+    #[test]
+    fn a_pack_coming_off_is_news() {
+        let loaded = sample(vec![charging(1, 50, 2_000)]);
+        let empty = sample(vec![Channel {
+            index: 1,
+            activity: Activity::Idle,
+            ..Channel::default()
+        }]);
+        assert_ne!(headline(&loaded), headline(&empty));
+    }
+
+    #[test]
+    fn the_numbers_moving_during_a_charge_is_not_news() {
+        // Otherwise the throttle would be defeated entirely and the file
+        // would churn every few seconds for the whole of a charge.
+        let early = sample(vec![charging(1, 50, 2_000), charging(2, 67, 2_500)]);
+        let later = sample(vec![charging(1, 74, 1_880), charging(2, 91, 900)]);
+        assert_eq!(headline(&early), headline(&later));
+    }
+
+    #[test]
+    fn the_order_channels_answer_in_does_not_matter() {
+        // A pass that hears from B before A is the same news as one that
+        // does not, and must not be reported as a change.
+        let forwards = sample(vec![charging(1, 50, 2_000), charging(2, 67, 2_500)]);
+        let backwards = sample(vec![charging(2, 67, 2_500), charging(1, 50, 2_000)]);
+        assert_eq!(headline(&forwards), headline(&backwards));
+    }
 }
