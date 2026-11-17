@@ -26,6 +26,7 @@
 mod args;
 mod history;
 mod report;
+mod serve;
 mod snapshot;
 mod stamp;
 
@@ -971,7 +972,7 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
     // one that refuses to start because a history file is unreadable.
     let record = history::directory(out, options.history.as_deref());
     let metrics_at = history::metrics_file(out);
-    let mut ledger = match Ledger::open(&record) {
+    let opened = match Ledger::open(&record) {
         Ok(ledger) => {
             for warning in ledger.warnings() {
                 eprintln!("history: {warning}");
@@ -984,6 +985,29 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
             None
         }
     };
+
+    // Shared with the HTTP server, when one is asked for, because a scan
+    // arriving from a phone writes to the same record this loop does.
+    let ledger: std::sync::Arc<tokio::sync::Mutex<Option<Ledger>>> =
+        std::sync::Arc::new(tokio::sync::Mutex::new(opened));
+
+    if let Some(port) = options.serve {
+        let token = serve::token(&record)?;
+        let serving = std::sync::Arc::new(serve::Serving {
+            ledger: std::sync::Arc::clone(&ledger),
+            state_file: out.to_string(),
+            metrics_file: metrics_at.to_string_lossy().to_string(),
+            token,
+        });
+        // Its own task. A listener that stops accepting must not take the
+        // charger down with it, and the reverse matters more: the reading
+        // keeps going whatever the network is doing.
+        tokio::spawn(async move {
+            if let Err(error) = serve::run(port, serving).await {
+                eprintln!("serve: {error}");
+            }
+        });
+    }
 
     let mut passes = 0u64;
     let mut failures = 0u64;
@@ -1028,9 +1052,12 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
 
                 // Feed the record before writing anything out, so the
                 // reading and the figures computed from it agree.
-                let live = match ledger.as_mut() {
-                    Some(ledger) => record_sample(ledger, sample, &metrics_at),
-                    None => Vec::new(),
+                let live = {
+                    let mut held = ledger.lock().await;
+                    match held.as_mut() {
+                        Some(ledger) => record_sample(ledger, sample, &metrics_at),
+                        None => Vec::new(),
+                    }
                 };
 
                 // News goes out at once; numbers wait for the interval.
@@ -1071,7 +1098,7 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
                 // A charger that has gone away cannot finish the run it was
                 // on. The record closes it after a while rather than leaving
                 // it open to swallow whatever happens next.
-                if let Some(ledger) = ledger.as_mut() {
+                if let Some(ledger) = ledger.lock().await.as_mut() {
                     if let Err(error) = ledger.tick(stamp::unix_now()) {
                         eprintln!("history: {error}");
                     }

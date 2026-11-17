@@ -16,7 +16,7 @@ chargedeck-ble.workspace = true
 chargedeck-x1.workspace = true
 chargedeck-history.workspace = true
 
-tokio = { version = "1", features = ["rt", "macros", "time", "signal"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "signal", "net", "io-util", "sync"] }
 serde_json = "1.0.133"
 
 [lints]

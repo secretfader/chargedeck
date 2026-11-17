@@ -34,6 +34,7 @@ struct SettingsWindow: View {
 enum Windows {
     private static var settings: NSWindow?
     private static var health: NSWindow?
+    private static var pairing: NSWindow?
 
     /// Show the settings and status window, making it the first time.
     static func showSettings() {
@@ -66,6 +67,19 @@ enum Windows {
             )
         }
         present(health)
+    }
+
+    /// Showing a phone how to reach this Mac.
+    static func showPairing() {
+        if pairing == nil {
+            pairing = make(
+                titled: "Pair a Phone",
+                view: PairingWindow(agent: AgentController.shared),
+                resizable: false,
+                size: nil
+            )
+        }
+        present(pairing)
     }
 
     private static func make<Content: View>(

@@ -240,6 +240,8 @@ pub struct Options {
     pub connect: Connect,
     /// Where the long term record lives, when not beside the state file.
     pub history: Option<String>,
+    /// Serve the record over HTTP on this port, for a phone to reach.
+    pub serve: Option<u16>,
     /// Which state file the history commands should read the record beside.
     pub state_file: String,
 }
@@ -311,6 +313,8 @@ OPTIONS:
     --chime <when>        With settings, once or repeat.
     --force               With settings, write even while a channel is busy.
     --channel <A|B>       With bind, which socket the pack went into.
+    --serve <port>        With agent, serve the record for a phone to reach.
+                          Needs the token kept beside the record.
     --capture <file>      With probe, record everything written and heard.
     --raw                 Print every frame, not just the decoded summary.
     --all                 With scan, print every device rather than likely ones.
@@ -363,6 +367,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
     let mut force = false;
     let mut channel: Option<String> = None;
     let mut clear = false;
+    let mut serve = None;
     let mut positional: Vec<String> = Vec::new();
 
     let mut index = 0;
@@ -423,6 +428,13 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
             "--force" => force = true,
             "--channel" => channel = Some(value("--channel")?),
             "--clear" => clear = true,
+            "--serve" => {
+                serve = Some(
+                    value("--serve")?
+                        .parse()
+                        .map_err(|_| "--serve wants a port number".to_string())?,
+                )
+            }
             "--pack" => pack = Some(value("--pack")?),
             "--limit" => {
                 limit = value("--limit")?
@@ -545,6 +557,7 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
         every: Duration::from_secs(every.max(5)),
         connect,
         history,
+        serve,
         state_file: out.unwrap_or_default(),
     })
 }

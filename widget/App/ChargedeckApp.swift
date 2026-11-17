@@ -48,6 +48,18 @@ final class AgentController: ObservableObject {
         }
     }
 
+    /// Which port the agent serves the record on, for a phone to reach.
+    ///
+    /// Zero turns it off. Off is the right default for anyone who never
+    /// wants a phone involved, since the alternative is opening a port on
+    /// the home network for a feature they are not using.
+    @Published var servePort: Int {
+        didSet {
+            UserDefaults.standard.set(servePort, forKey: "servePort")
+            restartIfRunning()
+        }
+    }
+
     /// How the agent should treat the Bluetooth link.
     ///
     /// The charger announces every connect and disconnect on its own screen,
@@ -68,6 +80,9 @@ final class AgentController: ObservableObject {
     private var process: Process?
     private var watcher: DispatchSourceFileSystemObject?
     private var poll: Timer?
+    /// The Bonjour advertisement, so a phone can find this without being
+    /// told an address that changes every time the router feels like it.
+    private var service: NetService?
     /// Whether the agent is meant to be running.
     ///
     /// Not the same question as whether it is. This is what the owner asked
@@ -87,6 +102,7 @@ final class AgentController: ObservableObject {
         displayName = SharedStore.displayName ?? ""
         autoStart = defaults.object(forKey: "autoStart") as? Bool ?? true
         connectMode = defaults.string(forKey: "connectMode") ?? "auto"
+        servePort = defaults.object(forKey: "servePort") as? Int ?? 0
         state = SharedStore.load()
         health = SharedStore.loadHealth()
         watch()
@@ -202,12 +218,16 @@ final class AgentController: ObservableObject {
         // No name filter. The agent picks the charger out of a scan itself,
         // ranking by how well a name matches and then by signal strength, so
         // this is not something the owner should have to know or type.
-        task.arguments = [
+        var arguments = [
             "agent",
             "--out", stateURL.path,
             "--every", String(interval),
             "--connect", connectMode,
         ]
+        if servePort > 0 {
+            arguments += ["--serve", String(servePort)]
+        }
+        task.arguments = arguments
 
         let pipe = Pipe()
         task.standardOutput = pipe
@@ -237,9 +257,40 @@ final class AgentController: ObservableObject {
             running = true
             shouldRun = true
             lastStart = Date()
+            advertise()
         } catch {
             lastLine = "could not start the agent: \(error.localizedDescription)"
         }
+    }
+
+    /// Tell the network this Mac is serving the record.
+    ///
+    /// Bonjour rather than a typed in address, because a home network hands
+    /// out a different one whenever it pleases and nobody should have to go
+    /// looking for it. The phone browses for the service and finds whichever
+    /// machine is running the agent.
+    private func advertise() {
+        service?.stop()
+        service = nil
+        guard servePort > 0 else { return }
+
+        let published = NetService(
+            domain: "local.",
+            type: "_chargedeck._tcp.",
+            name: Host.current().localizedName ?? "Chargedeck",
+            port: Int32(servePort)
+        )
+        published.publish()
+        service = published
+    }
+
+    /// The token a phone must present, which the agent writes beside the
+    /// record the first time it serves.
+    var pairingToken: String? {
+        guard let history = SharedStore.historyURL else { return nil }
+        let token = try? String(contentsOf: history.appendingPathComponent("token"), encoding: .utf8)
+        let trimmed = token?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed?.isEmpty == false) ? trimmed : nil
     }
 
     /// Start the agent again if it has died and was meant to be running.
@@ -262,6 +313,8 @@ final class AgentController: ObservableObject {
 
     func stop() {
         shouldRun = false
+        service?.stop()
+        service = nil
         if let pipe = process?.standardOutput as? Pipe {
             pipe.fileHandleForReading.readabilityHandler = nil
         }
@@ -602,6 +655,10 @@ struct MenuContent: View {
                 Spacer()
                 Button("Battery health") {
                     Windows.showHealth()
+                }
+                .controlSize(.small)
+                Button("Pair phone") {
+                    Windows.showPairing()
                 }
                 .controlSize(.small)
                 if !alwaysShowSettings {
