@@ -63,6 +63,26 @@ charger's clock is the authority: while it goes forwards the run is still a
 run, whatever the status byte says. The codes seen are recorded on the
 session so they can be chased rather than guessed at.
 
+## A run starts when the charger starts, not when it says so
+
+For the first moments of a programme the charger reports it as running while
+its own clock still reads zero, no current is flowing, and the state of
+charge has not been worked out yet so it comes back as nought. The pack
+voltage is real throughout, which is what makes the frame look measured.
+
+Opening a run on one of those is how a top up of a full pack came to be
+recorded as a charge from nought to a hundred per cent: thirteen milliamp
+hours moved, so the pack was credited with a capacity of thirteen milliamp
+hours and a full cycle of wear. A second run, caught one frame earlier, was
+recorded as nought to nought over no time at all, and between them they
+invented a pack that did not exist.
+
+So a run opens only once the charger has actually begun: either its clock has
+moved past zero or current is flowing. A genuine charge from an empty pack
+still opens at once, because current flows from the first moment, and a
+balance run still opens, because its clock moves even though it shifts almost
+no charge.
+
 ## A pack is a guess, and says so
 
 The charger reports no serial number. Two 6S LiHV packs are identical on the

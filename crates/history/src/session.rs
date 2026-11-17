@@ -473,8 +473,9 @@ impl Recorder {
             (Some(at), _) => {
                 changes.push(self.close(at, reading.at, false));
             }
-            // Nothing was running and now something is.
-            (None, state) if state.is_running() => {
+            // Nothing was running and now something is. Unless the
+            // charger has not actually begun, in which case wait.
+            (None, state) if state.is_running() && has_begun(reading) => {
                 if let Some(change) = self.start(reading) {
                     changes.push(change);
                 }
@@ -784,6 +785,29 @@ fn absorb(open: &mut Open, reading: &Reading) {
     }
 }
 
+/// Whether the charger has actually started working, as opposed to having
+/// merely announced a programme.
+///
+/// For the first moments of a run the charger reports the programme as
+/// running while its own clock still reads zero, no current is flowing and
+/// the state of charge has not been worked out yet, so it comes back as
+/// nought. The pack voltage is real throughout, which is what makes this
+/// hard to spot: the frame looks measured.
+///
+/// Opening a run on one of those is how a top up of a full pack came to be
+/// recorded as a charge from nought to a hundred per cent. Thirteen milliamp
+/// hours moved, so the pack was credited with a capacity of thirteen milliamp
+/// hours and a full cycle of wear. A second run, caught one frame earlier,
+/// was recorded as nought to nought over no time at all.
+///
+/// Either the clock has moved or current is flowing. Both are things only a
+/// programme that has started can show, and a genuine charge from an empty
+/// pack still qualifies, because current flows from the first moment.
+fn has_begun(reading: &Reading) -> bool {
+    reading.elapsed_s.is_some_and(|elapsed| elapsed > 0)
+        || reading.current_ma.is_some_and(|current| current != 0)
+}
+
 /// One reading reduced to the fields worth drawing.
 fn trace_point(reading: &Reading) -> TracePoint {
     TracePoint {
@@ -916,6 +940,89 @@ mod tests {
         assert_eq!(finished[0].end_soc, Some(38));
         // An incomplete run cannot measure capacity, whatever else it holds.
         assert_eq!(finished[0].measured_capacity_mah(), None);
+    }
+
+    /// The frame the charger sends in the first moments of a programme:
+    /// running, clock at zero, no current, and a state of charge it has not
+    /// worked out yet. The pack voltage is real, which is what made this
+    /// look like a measurement.
+    fn announced_but_not_started(at: i64) -> Reading {
+        Reading {
+            soc_percent: Some(0),
+            current_ma: Some(0),
+            elapsed_s: Some(0),
+            charge_mah: Some(0),
+            pack_mv: Some(25_413),
+            ..charging(at, 0, 0, 0)
+        }
+    }
+
+    #[test]
+    fn a_programme_that_has_only_been_announced_does_not_open_a_run() {
+        let mut recorder = Recorder::new();
+        assert!(recorder
+            .observe(&announced_but_not_started(1_000))
+            .is_empty());
+        assert!(recorder.on_channel(1).is_none(), "nothing to record yet");
+    }
+
+    #[test]
+    fn a_full_pack_topped_up_is_not_recorded_as_a_charge_from_empty() {
+        // The real sequence: the announcement frame, then the charger works
+        // out that the pack is already full. Taking the first frame's nought
+        // as the starting point claimed a hundred points of charge for the
+        // thirteen milliamp hours that actually moved, which made the pack
+        // a thirteen milliamp hour cell that had just done a full cycle.
+        let mut readings = vec![announced_but_not_started(1_000)];
+        for step in 1..=4u32 {
+            readings.push(charging(
+                1_000 + i64::from(step) * 60,
+                step * 60,
+                100,
+                step * 4,
+            ));
+        }
+        let mut done = charging(1_300, 300, 100, 13);
+        done.state = RunState::Done;
+        readings.push(done);
+
+        let finished = closed(&run(&readings).1);
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].start_soc, Some(100), "it started full");
+        assert_eq!(finished[0].soc_span(), Some(0));
+        assert_eq!(
+            finished[0].measured_capacity_mah(),
+            None,
+            "a top up measures nothing"
+        );
+    }
+
+    #[test]
+    fn a_genuine_charge_from_empty_still_opens_at_once() {
+        // Current flows from the first moment, which is what separates a
+        // real empty pack from the announcement frame.
+        let mut first = charging(1_000, 0, 0, 0);
+        first.current_ma = Some(2_000);
+        let mut recorder = Recorder::new();
+        let changes = recorder.observe(&first);
+
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].phase, Phase::Opened);
+        assert_eq!(changes[0].session.start_soc, Some(0));
+    }
+
+    #[test]
+    fn a_balance_run_with_no_current_opens_once_the_clock_moves() {
+        // Balancing shifts almost nothing, so current cannot be the test on
+        // its own. The charger's clock having moved is enough.
+        let mut quiet = charging(1_060, 60, 96, 0);
+        quiet.current_ma = Some(0);
+        quiet.state = RunState::Balancing;
+
+        let mut recorder = Recorder::new();
+        let changes = recorder.observe(&quiet);
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].session.kind, Kind::Balance);
     }
 
     #[test]
