@@ -32,6 +32,7 @@ use crate::eta::{self, Eta};
 use crate::metrics::Rollup;
 use crate::pack::{Pack, PackBook};
 use crate::reading::{Kind, Reading};
+use crate::scan::{self, Armed, Scanned};
 use crate::session::{Change, Phase, Recorder, Session};
 
 /// How often a run in progress is written down.
@@ -120,6 +121,8 @@ pub struct Ledger {
     sessions: BTreeMap<String, Session>,
     /// When each run in progress was last written down.
     checkpointed: BTreeMap<String, i64>,
+    /// Scans waiting for a run to attach themselves to.
+    armed: Vec<Armed>,
     /// Lines that could not be read, kept so somebody can be told.
     warnings: Vec<String>,
     /// How many lines the session file held when it was read.
@@ -183,9 +186,12 @@ impl Ledger {
             .cloned()
             .collect();
 
+        let armed: Vec<Armed> = read_lines(&root.join("armed.jsonl"), &mut warnings)?;
+
         Ok(Ledger {
             root,
             book,
+            armed,
             recorder: Recorder::resuming_with(open, adoptable),
             sessions: held,
             checkpointed: BTreeMap::new(),
@@ -215,6 +221,29 @@ impl Ledger {
     fn settle(&mut self, changes: Vec<Change>) -> Result<Vec<Change>, Error> {
         let mut settled = Vec::with_capacity(changes.len());
         for mut change in changes {
+            // A scan taken before the pack went on, now claimed by the run
+            // it was waiting for. This beats the guess below outright,
+            // because it is the only identity here that was read rather
+            // than inferred.
+            if change.phase == Phase::Opened && change.session.pack.is_none() {
+                let now = change.session.started;
+                self.armed.retain(|held| held.is_live(now));
+                if let Some(at) = self
+                    .armed
+                    .iter()
+                    .position(|held| held.wants(change.session.channel))
+                {
+                    let held = self.armed.remove(at);
+                    let (pack, _) =
+                        self.book
+                            .for_serial(&held.serial, &change.session.fingerprint, now);
+                    self.write_pack(&pack)?;
+                    self.rewrite_armed()?;
+                    self.recorder.set_pack(change.session.channel, pack.clone());
+                    change.session.pack = Some(pack);
+                }
+            }
+
             if change.session.pack.is_none() && change.session.fingerprint.is_real() {
                 // Whatever is on the other channel right now cannot also be
                 // on this one.
@@ -375,6 +404,123 @@ impl Ledger {
         self.append("sessions.jsonl", &copy)
     }
 
+    /// Take a serial scanned off a pack and work out what it belongs to.
+    ///
+    /// `channel` is what the scanner said, where it said anything. Leaving
+    /// it out asks this to work it out, which it can whenever exactly one
+    /// run has recently started with nothing claiming it.
+    ///
+    /// Returns what happened rather than just succeeding, because the three
+    /// outcomes want three different things from whoever is holding the
+    /// phone: nothing, nothing, and a choice.
+    pub fn scan(&mut self, serial: &str, channel: Option<u8>, now: i64) -> Result<Scanned, Error> {
+        let serial = serial.trim();
+        if serial.is_empty() {
+            return Err(Error::NoSuchPack {
+                id: "a scan needs a serial".to_string(),
+            });
+        }
+        self.armed.retain(|held| held.is_live(now));
+
+        // Runs that could be meant: channel, when it started, and whether a
+        // scan has already settled what is on it.
+        let open: Vec<(u8, i64, bool)> = self
+            .recorder
+            .in_progress()
+            .map(|session| {
+                let claimed = session
+                    .pack
+                    .as_deref()
+                    .and_then(|id| self.book.get(id))
+                    .is_some_and(|pack| pack.serial.is_some());
+                (session.channel, session.started, claimed)
+            })
+            .collect();
+        let candidates = scan::candidates(&open, now);
+
+        // A channel asked for by name narrows it to that one.
+        let wanted: Vec<u8> = match channel {
+            Some(channel) => candidates
+                .iter()
+                .copied()
+                .filter(|c| *c == channel)
+                .collect(),
+            None => candidates,
+        };
+
+        if wanted.len() > 1 {
+            return Ok(Scanned::Ambiguous { channels: wanted });
+        }
+
+        let fingerprint = wanted
+            .first()
+            .and_then(|channel| self.recorder.on_channel(*channel))
+            .map(|session| session.fingerprint.clone())
+            .unwrap_or_default();
+        let (pack, fresh) = self.book.for_serial(serial, &fingerprint, now);
+        self.write_pack(&pack)?;
+
+        match wanted.first() {
+            Some(channel) => {
+                let session = self.attach(*channel, &pack)?;
+                Ok(Scanned::Attached {
+                    pack,
+                    channel: *channel,
+                    session,
+                    fresh,
+                })
+            }
+            None => {
+                // Nothing to attach to, so hold it for the next run. One
+                // scan per channel at a time: scanning twice before putting
+                // anything on means the second was the one meant.
+                self.armed.retain(|held| held.channel != channel);
+                let held = Armed {
+                    serial: serial.to_string(),
+                    channel,
+                    at: now,
+                };
+                self.append("armed.jsonl", &held)?;
+                self.armed.push(held);
+                Ok(Scanned::Waiting {
+                    pack,
+                    channel,
+                    fresh,
+                })
+            }
+        }
+    }
+
+    /// Put a pack onto the run going on a channel, and write it down.
+    fn attach(&mut self, channel: u8, pack: &str) -> Result<String, Error> {
+        self.recorder.set_pack(channel, pack.to_string());
+        let Some(session) = self.recorder.on_channel(channel).cloned() else {
+            return Err(Error::NoSuchSession {
+                id: format!("nothing running on channel {channel}"),
+            });
+        };
+        self.append("sessions.jsonl", &session)?;
+        self.sessions.insert(session.id.clone(), session.clone());
+        Ok(session.id)
+    }
+
+    /// Scans still waiting for a run.
+    pub fn waiting(&self) -> &[Armed] {
+        &self.armed
+    }
+
+    /// Throw away scans that have not attached to anything yet.
+    ///
+    /// For the wrong label scanned, or a pack picked up and put back. They
+    /// expire on their own, but ten minutes is a long time to wait knowing
+    /// the next charge will be filed under the wrong battery.
+    pub fn forget_waiting(&mut self) -> Result<usize, Error> {
+        let had = self.armed.len();
+        self.armed.clear();
+        self.rewrite_armed()?;
+        Ok(had)
+    }
+
     /// Remove a run from the record for good.
     ///
     /// For the case where a run should never have been recorded at all,
@@ -419,6 +565,12 @@ impl Ledger {
         };
         change(pack);
         self.write_pack(id)
+    }
+
+    /// Replace the waiting scans file with what is still waiting.
+    fn rewrite_armed(&self) -> Result<(), Error> {
+        let held: Vec<&Armed> = self.armed.iter().collect();
+        self.rewrite("armed.jsonl", &held)
     }
 
     /// Append a pack's current state.
@@ -968,6 +1120,194 @@ mod tests {
             ledger.forget("never-existed"),
             Err(Error::NoSuchSession { .. })
         ));
+    }
+
+    #[test]
+    fn a_scan_lands_on_the_run_that_just_started() {
+        // The common case: put the pack on, scan it, done.
+        let scratch = Scratch::new("scan-obvious");
+        let mut ledger = scratch.open();
+        ledger.observe(&charging(1_000, 0, 20, 0)).unwrap();
+
+        let what = ledger.scan("PK-0007", None, 1_030).unwrap();
+        let Scanned::Attached {
+            pack,
+            channel,
+            fresh,
+            ..
+        } = what
+        else {
+            panic!("expected it to attach, got {what:?}");
+        };
+        assert_eq!(channel, 1);
+        assert!(fresh, "a serial never seen before");
+        assert_eq!(
+            ledger.packs().get(&pack).unwrap().serial.as_deref(),
+            Some("PK-0007")
+        );
+        assert_eq!(
+            ledger.in_progress(1).unwrap().pack.as_deref(),
+            Some(&pack[..])
+        );
+    }
+
+    #[test]
+    fn the_same_serial_comes_back_to_the_same_pack() {
+        let scratch = Scratch::new("scan-same");
+        let mut ledger = scratch.open();
+        ledger.observe(&charging(1_000, 0, 20, 0)).unwrap();
+        let first = match ledger.scan("PK-0007", None, 1_030).unwrap() {
+            Scanned::Attached { pack, .. } => pack,
+            other => panic!("{other:?}"),
+        };
+        charge_into(&mut ledger, 50_000);
+
+        ledger.observe(&charging(500_000, 0, 20, 0)).unwrap();
+        let again = match ledger.scan("PK-0007", None, 500_030).unwrap() {
+            Scanned::Attached { pack, fresh, .. } => {
+                assert!(!fresh, "this serial is on file");
+                pack
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(first, again);
+    }
+
+    #[test]
+    fn two_packs_going_on_together_asks_rather_than_guessing() {
+        let scratch = Scratch::new("scan-ambiguous");
+        let mut ledger = scratch.open();
+        ledger.observe(&charging(1_000, 0, 20, 0)).unwrap();
+        let mut other = charging(1_004, 0, 90, 0);
+        other.channel = 2;
+        ledger.observe(&other).unwrap();
+
+        match ledger.scan("PK-0007", None, 1_030).unwrap() {
+            Scanned::Ambiguous { channels } => assert_eq!(channels, vec![1, 2]),
+            other => panic!("a coin toss is not an answer: {other:?}"),
+        }
+
+        // Naming the channel settles it.
+        match ledger.scan("PK-0007", Some(2), 1_040).unwrap() {
+            Scanned::Attached { channel, .. } => assert_eq!(channel, 2),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn scanning_the_second_pack_does_not_take_the_first_ones_identity() {
+        let scratch = Scratch::new("scan-pair");
+        let mut ledger = scratch.open();
+        ledger.observe(&charging(1_000, 0, 20, 0)).unwrap();
+        let mut other = charging(1_004, 0, 90, 0);
+        other.channel = 2;
+        ledger.observe(&other).unwrap();
+
+        ledger.scan("PK-0001", Some(1), 1_030).unwrap();
+        // Now only channel two is unclaimed, so the next scan is obvious.
+        match ledger.scan("PK-0002", None, 1_040).unwrap() {
+            Scanned::Attached { channel, .. } => assert_eq!(channel, 2),
+            other => panic!("{other:?}"),
+        }
+
+        let first = ledger.in_progress(1).unwrap().pack.clone().unwrap();
+        let second = ledger.in_progress(2).unwrap().pack.clone().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            ledger.packs().get(&first).unwrap().serial.as_deref(),
+            Some("PK-0001")
+        );
+        assert_eq!(
+            ledger.packs().get(&second).unwrap().serial.as_deref(),
+            Some("PK-0002")
+        );
+    }
+
+    #[test]
+    fn a_scan_at_the_shelf_waits_for_the_pack_to_go_on() {
+        let scratch = Scratch::new("scan-armed");
+        let mut ledger = scratch.open();
+
+        match ledger.scan("PK-0007", None, 1_000).unwrap() {
+            Scanned::Waiting { channel, .. } => assert_eq!(channel, None),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(ledger.waiting().len(), 1);
+
+        ledger.observe(&charging(1_060, 0, 20, 0)).unwrap();
+        let pack = ledger.in_progress(1).unwrap().pack.clone().unwrap();
+        assert_eq!(
+            ledger.packs().get(&pack).unwrap().serial.as_deref(),
+            Some("PK-0007"),
+            "the waiting scan claimed the run"
+        );
+        assert!(ledger.waiting().is_empty(), "and stopped waiting");
+    }
+
+    #[test]
+    fn a_forgotten_scan_expires_rather_than_claiming_something_hours_later() {
+        let scratch = Scratch::new("scan-stale");
+        let mut ledger = scratch.open();
+        ledger.scan("PK-0007", None, 1_000).unwrap();
+
+        // Hours pass, then an unrelated pack goes on.
+        ledger.observe(&charging(1_000 + 20_000, 0, 20, 0)).unwrap();
+        let pack = ledger.in_progress(1).unwrap().pack.clone().unwrap();
+        assert_eq!(
+            ledger.packs().get(&pack).unwrap().serial,
+            None,
+            "a stale scan must not name it"
+        );
+    }
+
+    #[test]
+    fn a_scanned_pack_is_never_guessed_onto_another_run() {
+        // The guess works by elimination over packs of the same shape. One
+        // that carries a serial is out of that pool entirely, or an
+        // inference would quietly overwrite a fact.
+        let scratch = Scratch::new("scan-exclusive");
+        let mut ledger = scratch.open();
+        ledger.observe(&charging(1_000, 0, 20, 0)).unwrap();
+        let named = match ledger.scan("PK-0007", None, 1_030).unwrap() {
+            Scanned::Attached { pack, .. } => pack,
+            other => panic!("{other:?}"),
+        };
+        for step in 1..6u32 {
+            let mut stopped = charging(1_000 + i64::from(step) * 60, 0, 20, 0);
+            stopped.state = RunState::Idle;
+            ledger.observe(&stopped).unwrap();
+        }
+
+        // A later run of exactly the same shape, with no scan.
+        ledger.observe(&charging(900_000, 0, 20, 0)).unwrap();
+        let guessed = ledger.in_progress(1).unwrap().pack.clone().unwrap();
+        assert_ne!(guessed, named);
+        assert_eq!(ledger.packs().get(&guessed).unwrap().serial, None);
+    }
+
+    #[test]
+    fn a_scan_survives_the_process_restarting() {
+        let scratch = Scratch::new("scan-restart");
+        {
+            let mut ledger = scratch.open();
+            ledger.scan("PK-0007", None, 1_000).unwrap();
+        }
+
+        let mut ledger = scratch.open();
+        assert_eq!(ledger.waiting().len(), 1);
+        ledger.observe(&charging(1_060, 0, 20, 0)).unwrap();
+        let pack = ledger.in_progress(1).unwrap().pack.clone().unwrap();
+        assert_eq!(
+            ledger.packs().get(&pack).unwrap().serial.as_deref(),
+            Some("PK-0007")
+        );
+    }
+
+    #[test]
+    fn a_scan_with_nothing_on_it_is_refused() {
+        let scratch = Scratch::new("scan-empty");
+        let mut ledger = scratch.open();
+        assert!(ledger.scan("   ", None, 1_000).is_err());
     }
 
     #[test]

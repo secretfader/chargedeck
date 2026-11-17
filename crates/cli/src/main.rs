@@ -173,6 +173,22 @@ async fn run(options: Options) -> Result<(), String> {
             Ok(())
         }
         Command::Pack { change } => amend(&options, change),
+        Command::Bind { serial, channel } if serial.is_empty() => {
+            let mut ledger = record(&options)?;
+            let dropped = ledger.forget_waiting().map_err(|error| error.to_string())?;
+            println!("Threw away {dropped} waiting scan(s).");
+            let _ = channel;
+            Ok(())
+        }
+        Command::Bind { serial, channel } => {
+            let mut ledger = record(&options)?;
+            let what = ledger
+                .scan(serial, *channel, stamp::unix_now())
+                .map_err(|error| error.to_string())?;
+            report::scanned(&ledger, &what);
+            refresh_metrics(&options, &ledger);
+            Ok(())
+        }
         Command::Forget { session } => {
             let mut ledger = record(&options)?;
             let gone = ledger

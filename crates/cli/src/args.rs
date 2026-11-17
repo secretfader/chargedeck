@@ -97,6 +97,13 @@ pub enum Command {
         /// Which change.
         change: PackChange,
     },
+    /// Attach a serial scanned off a pack to the run it belongs to.
+    Bind {
+        /// The serial from the label, or nothing when clearing.
+        serial: String,
+        /// Which socket, where the scanner knew. Worked out when left out.
+        channel: Option<u8>,
+    },
     /// Remove a run from the record for good.
     Forget {
         /// Which run.
@@ -274,6 +281,9 @@ THE RECORD:
                               Add a second pack of a shape already known, so
                               two identical batteries can be told apart.
     pack move <run> <pack>    Say a run belonged to a different pack.
+    bind <serial>         Say which pack is on the charger, by its label.
+                          --channel A|B when both channels just started.
+                          --clear to throw away a scan that has not landed.
     forget <run>          Remove a run from the record for good.
     compact               Rewrite the record with one line per run.
 
@@ -300,6 +310,7 @@ OPTIONS:
     --volume <level>      With settings, off, low, medium or high.
     --chime <when>        With settings, once or repeat.
     --force               With settings, write even while a channel is busy.
+    --channel <A|B>       With bind, which socket the pack went into.
     --capture <file>      With probe, record everything written and heard.
     --raw                 Print every frame, not just the decoded summary.
     --all                 With scan, print every device rather than likely ones.
@@ -350,6 +361,8 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
     let mut volume: Option<String> = None;
     let mut chime: Option<String> = None;
     let mut force = false;
+    let mut channel: Option<String> = None;
+    let mut clear = false;
     let mut positional: Vec<String> = Vec::new();
 
     let mut index = 0;
@@ -408,6 +421,8 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
             "--volume" => volume = Some(value("--volume")?),
             "--chime" => chime = Some(value("--chime")?),
             "--force" => force = true,
+            "--channel" => channel = Some(value("--channel")?),
+            "--clear" => clear = true,
             "--pack" => pack = Some(value("--pack")?),
             "--limit" => {
                 limit = value("--limit")?
@@ -491,6 +506,20 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
         "pack" => Command::Pack {
             change: pack_change(&positional)?,
         },
+        "bind" if clear => Command::Bind {
+            serial: String::new(),
+            channel: None,
+        },
+        "bind" => Command::Bind {
+            serial: positional
+                .first()
+                .cloned()
+                .ok_or_else(|| "bind needs the serial from the pack's label".to_string())?,
+            channel: match channel {
+                Some(text) => Some(parse_channel(&text)?),
+                None => None,
+            },
+        },
         "forget" => Command::Forget {
             session: positional
                 .first()
@@ -518,6 +547,18 @@ pub fn parse<I: Iterator<Item = String>>(mut args: I) -> Result<Options, String>
         history,
         state_file: out.unwrap_or_default(),
     })
+}
+
+/// Read a channel as the front panel names it, or as the wire numbers it.
+///
+/// Both, because the panel says A and B while everything underneath counts
+/// from one, and whoever is typing should not have to know that.
+fn parse_channel(text: &str) -> Result<u8, String> {
+    match text.trim().to_ascii_uppercase().as_str() {
+        "A" | "1" => Ok(1),
+        "B" | "2" => Ok(2),
+        other => Err(format!("{other:?} is not channel A or B")),
+    }
 }
 
 /// Parse the words after `pack`.

@@ -39,6 +39,15 @@ pub struct Fingerprint {
 }
 
 impl Fingerprint {
+    /// A stand in built from a serial, for a pack met before the charger
+    /// has said anything about it.
+    pub fn from_serial(serial: &str) -> Self {
+        Fingerprint {
+            chemistry: serial.to_string(),
+            cells: 0,
+        }
+    }
+
     /// A fingerprint from the two fields that make one.
     pub fn new(chemistry: &str, cells: u8) -> Self {
         Fingerprint {
@@ -60,6 +69,9 @@ impl Fingerprint {
         } else {
             chemistry
         };
+        if self.cells == 0 {
+            return chemistry;
+        }
         format!("{}-{}s", chemistry, self.cells)
     }
 
@@ -90,6 +102,16 @@ pub struct Pack {
     pub name: String,
     /// What the charger sees.
     pub fingerprint: Fingerprint,
+    /// The serial from the label on the pack, where one has been scanned.
+    ///
+    /// The only identity here that is a fact rather than a guess. Everything
+    /// else in this module works out which battery is on the charger by
+    /// elimination, because the charger reports nothing that separates two
+    /// packs of the same shape. A serial read off the pack itself answers
+    /// the question outright, and a pack that has one stops relying on the
+    /// guesswork entirely.
+    #[serde(default)]
+    pub serial: Option<String>,
     /// The capacity printed on the label, in milliamp hours, if it was given.
     ///
     /// Optional because the charger cannot measure it and the owner may not
@@ -117,6 +139,7 @@ impl Pack {
             name: fingerprint.default_name(),
             id,
             fingerprint,
+            serial: None,
             rated_mah: None,
             first_seen: at,
             last_seen: at,
@@ -150,6 +173,58 @@ impl PackBook {
     /// One pack by identifier.
     pub fn get(&self, id: &str) -> Option<&Pack> {
         self.packs.iter().find(|pack| pack.id == id)
+    }
+
+    /// One pack by the serial scanned off its label.
+    pub fn by_serial(&self, serial: &str) -> Option<&Pack> {
+        self.packs
+            .iter()
+            .find(|pack| pack.serial.as_deref() == Some(serial))
+    }
+
+    /// The pack carrying a serial, inventing one if it is new.
+    ///
+    /// Returns the identifier and whether it had to be invented. A serial is
+    /// taken at face value: if the label says this is a different battery
+    /// then it is, whatever the chemistry and cell count happen to match.
+    pub fn for_serial(
+        &mut self,
+        serial: &str,
+        fingerprint: &Fingerprint,
+        at: i64,
+    ) -> (String, bool) {
+        if let Some(pack) = self.by_serial(serial) {
+            let id = pack.id.clone();
+            if let Some(pack) = self.get_mut(&id) {
+                pack.last_seen = pack.last_seen.max(at);
+                // A pack first met at the shelf has no shape yet. Fill it in
+                // the moment the charger says what it is, and give it a
+                // proper name if it is still going by its serial.
+                if !pack.fingerprint.is_real() && fingerprint.is_real() {
+                    if pack.name == serial {
+                        pack.name = fingerprint.default_name();
+                    }
+                    pack.fingerprint = fingerprint.clone();
+                }
+            }
+            return (id, false);
+        }
+
+        let id = if fingerprint.is_real() {
+            self.free_id(fingerprint)
+        } else {
+            self.free_id(&Fingerprint::from_serial(serial))
+        };
+        let mut pack = Pack::new(id.clone(), fingerprint.clone(), at);
+        // Scanned off a shelf, so nothing yet says how many cells it has or
+        // what chemistry it is. The serial is all there is to call it, and
+        // it beats "0S pack" by a distance.
+        if !fingerprint.is_real() {
+            pack.name = serial.to_string();
+        }
+        pack.serial = Some(serial.to_string());
+        self.put(pack);
+        (id, true)
     }
 
     /// One pack by identifier, to change.
@@ -197,6 +272,10 @@ impl PackBook {
             .packs
             .iter()
             .filter(|pack| !pack.retired && &pack.fingerprint == fingerprint)
+            // A pack that carries a serial is only ever chosen by that
+            // serial. Guessing one onto a run would overwrite a fact with an
+            // inference, and the whole point of scanning is not to do that.
+            .filter(|pack| pack.serial.is_none())
             .filter(|pack| !in_use.iter().any(|busy| busy == &pack.id))
             .max_by_key(|pack| pack.last_seen)
             .map(|pack| pack.id.clone());
@@ -334,6 +413,55 @@ mod tests {
         assert_eq!(id, "lipo-4s");
         assert!(fresh);
         assert_eq!(book.all().len(), 2);
+    }
+
+    #[test]
+    fn a_pack_scanned_at_the_shelf_goes_by_its_serial_until_it_has_a_shape() {
+        // Nothing has told us the chemistry or the cell count yet, so the
+        // serial is all there is to call it. "0S pack" is not a name.
+        let mut book = PackBook::new();
+        let (id, fresh) = book.for_serial("PK-0007", &Fingerprint::default(), 1_000);
+        assert!(fresh);
+        assert_eq!(book.get(&id).unwrap().name, "PK-0007");
+        assert_eq!(book.get(&id).unwrap().serial.as_deref(), Some("PK-0007"));
+        assert!(!id.contains("0s"), "{id} should not claim nought cells");
+    }
+
+    #[test]
+    fn the_shape_is_filled_in_the_moment_the_charger_says_what_it_is() {
+        let mut book = PackBook::new();
+        let (id, _) = book.for_serial("PK-0007", &Fingerprint::default(), 1_000);
+        let (again, fresh) = book.for_serial("PK-0007", &lihv6(), 2_000);
+
+        assert_eq!(id, again, "the same pack, now better described");
+        assert!(!fresh);
+        assert_eq!(book.get(&id).unwrap().fingerprint, lihv6());
+        assert_eq!(book.get(&id).unwrap().name, "6S LiHV");
+    }
+
+    #[test]
+    fn a_name_the_owner_chose_survives_learning_the_shape() {
+        let mut book = PackBook::new();
+        let (id, _) = book.for_serial("PK-0007", &Fingerprint::default(), 1_000);
+        book.get_mut(&id).unwrap().name = "Left wing".to_string();
+        book.for_serial("PK-0007", &lihv6(), 2_000);
+        assert_eq!(book.get(&id).unwrap().name, "Left wing");
+    }
+
+    #[test]
+    fn a_serial_is_taken_at_face_value_over_a_matching_shape() {
+        // Two 6S LiHV packs, one scanned. The scanned one must never be
+        // handed to a run by elimination, or a fact gets overwritten by an
+        // inference.
+        let mut book = PackBook::new();
+        let (scanned, _) = book.for_serial("PK-0007", &lihv6(), 1_000);
+        let (guessed, fresh) = book.assign(&lihv6(), 2_000, &[]).unwrap();
+
+        assert_ne!(scanned, guessed);
+        assert!(
+            fresh,
+            "the guess invents its own rather than taking the named one"
+        );
     }
 
     #[test]

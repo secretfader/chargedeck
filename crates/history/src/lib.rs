@@ -31,6 +31,7 @@ pub mod ledger;
 pub mod metrics;
 pub mod pack;
 pub mod reading;
+pub mod scan;
 pub mod session;
 
 pub use eta::{Basis, Eta};
@@ -38,4 +39,5 @@ pub use ledger::Ledger;
 pub use metrics::{HealthPoint, PackHealth, Rollup};
 pub use pack::{Fingerprint, Pack, PackBook};
 pub use reading::{Kind, Reading, RunState};
+pub use scan::{Armed, Scanned};
 pub use session::{Change, Phase, Recorder, Session};

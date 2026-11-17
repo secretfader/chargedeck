@@ -431,6 +431,67 @@ pub fn settings(settings: &chargedeck_x1::ovonic::Settings) {
     println!("trickle ends at     {}%", settings.trickle_end_percent);
 }
 
+/// Say what a scanned serial turned out to mean.
+pub fn scanned(ledger: &chargedeck_history::Ledger, what: &chargedeck_history::Scanned) {
+    use chargedeck_history::Scanned;
+
+    let name = |id: &str| {
+        ledger
+            .packs()
+            .get(id)
+            .map(|pack| pack.name.clone())
+            .unwrap_or_else(|| id.to_string())
+    };
+    let label = |channel: u8| match channel {
+        1 => "A".to_string(),
+        2 => "B".to_string(),
+        other => other.to_string(),
+    };
+
+    match what {
+        Scanned::Attached {
+            pack,
+            channel,
+            fresh,
+            ..
+        } => {
+            println!("{} is on channel {}.", name(pack), label(*channel));
+            if *fresh {
+                println!("That serial is new, so it has a pack of its own now.");
+                println!("Name it with: chargedeck pack name {pack} <text>");
+            }
+        }
+        Scanned::Waiting {
+            pack,
+            channel,
+            fresh,
+        } => {
+            match channel {
+                Some(channel) => println!(
+                    "Nothing running on channel {}. {} will claim it when it starts.",
+                    label(*channel),
+                    name(pack)
+                ),
+                None => println!(
+                    "Nothing running. {} will claim the next run to start.",
+                    name(pack)
+                ),
+            }
+            if *fresh {
+                println!("That serial is new, so it has a pack of its own now.");
+            }
+        }
+        Scanned::Ambiguous { channels } => {
+            let which: Vec<String> = channels.iter().map(|c| label(*c)).collect();
+            println!(
+                "Both {} started together, so nothing here can say which this is.",
+                which.join(" and ")
+            );
+            println!("Say which: chargedeck bind <serial> --channel {}", which[0]);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
