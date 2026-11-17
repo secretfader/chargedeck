@@ -78,6 +78,40 @@ targets:
           codesign --force --options runtime --timestamp=none \
             --sign "${EXPANDED_CODE_SIGN_IDENTITY}" "$SRCROOT/Agent/chargedeck"
 
+  ChargedeckPhone:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Phone
+      # The models only, not SharedStore: that reaches into an App Group
+      # container on the Mac, which means nothing on a phone. The phone gets
+      # the same readings over the network instead.
+      - path: Shared/ChargerState.swift
+      - path: Shared/BatteryHealth.swift
+      - path: Shared/StatusInk.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.secretfader.chargedeck.phone
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+    info:
+      path: Phone/Info.plist
+      properties:
+        CFBundleDisplayName: Chargedeck
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        # Reading a label off a battery is the whole point of this app.
+        NSCameraUsageDescription: Chargedeck reads the code on a battery's label so it knows which pack is on the charger.
+        # Finding the Mac without being told an address the router keeps
+        # changing, and then talking to it.
+        NSLocalNetworkUsageDescription: Chargedeck finds the Mac running the charger agent on your local network.
+        NSBonjourServices:
+          - _chargedeck._tcp
+
   ChargedeckWidget:
     type: app-extension
     platform: macOS

@@ -56,6 +56,21 @@ app: cli  ## Build Chargedeck.app, the menu bar app and widget
 		|| { echo "xcodebuild failed; the lines above are the reason"; exit 1; }
 	@echo "built widget/build/Build/Products/$(CONFIG)/Chargedeck.app"
 
+.PHONY: phone
+phone:  ## Build the iOS companion for the simulator
+	cd widget && xcodegen generate
+	cd widget && xcodebuild \
+		-project Chargedeck.xcodeproj \
+		-scheme ChargedeckPhone \
+		-configuration $(CONFIG) \
+		-derivedDataPath build-ios \
+		-destination 'generic/platform=iOS Simulator' \
+		-allowProvisioningUpdates \
+		MARKETING_VERSION=$(VERSION) \
+		build | grep -E 'error:|warning:|\*\* BUILD' \
+		|| { echo "xcodebuild failed; the lines above are the reason"; exit 1; }
+	@echo "built the phone app. Run it on a device from Xcode: it needs a camera."
+
 .PHONY: install
 install: app  ## Build and install into /Applications, then launch it
 	@pkill -f 'Chargedeck.app/Contents/MacOS/Chargedeck' 2>/dev/null || true
