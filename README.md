@@ -1,4 +1,4 @@
-# chargedeck
+# ⚡ Chargedeck
 
 Your charger knows a lot more about your batteries than it ever tells you.
 Chargedeck listens to it over Bluetooth and keeps the record: what every cell
@@ -9,11 +9,40 @@ It runs as a menu bar app and desktop widget on your Mac, or as a small service
 on a Raspberry Pi that keeps recording after you close the laptop. Either one
 uses the Bluetooth radio it already has, so there's nothing else to buy.
 
-Chargedeck is an independent project. It isn't made by or affiliated with
-Ovonic. It's also no substitute for being in the room: don't leave lithium
-packs charging unattended, no matter what's watching them.
+<table>
+<tr>
+<td width="33%" valign="top">
 
-## On a Raspberry Pi
+### 🔋 Every Cell
+
+Voltage and internal resistance for each cell, live while the pack charges.
+
+</td>
+<td width="33%" valign="top">
+
+### 📈 Every Pack
+
+Real capacity, cycles and wear, measured again as you charge.
+
+</td>
+<td width="33%" valign="top">
+
+### 🏠 All Yours
+
+The record stays on your own machine. There's no account and no cloud.
+
+</td>
+</tr>
+</table>
+
+> [!WARNING]
+> **Don't leave lithium packs charging unattended.** Chargedeck keeps a record.
+> It isn't a safety device, and it's no substitute for being in the room.
+
+Chargedeck is an independent project. It isn't made by or affiliated with
+Ovonic.
+
+## 🍓 On a Raspberry Pi
 
 It's built for a Pi 3, a Zero 2 W, or newer, with Raspberry Pi OS 11 or later.
 Run `getconf LONG_BIT` if you're not sure which download you need: `arm64` is
@@ -34,17 +63,19 @@ chargedeck packs                             # your packs and their health
 sudo -u chargedeck chargedeck pack rate lihv-6s 1050
 ```
 
-The last one runs as the `chargedeck` user on purpose. The service owns the
-record, and a file rewritten by anybody else is one it can't add to.
+> [!IMPORTANT]
+> The last one runs as the `chargedeck` user on purpose. The service owns the
+> record, and a file rewritten by anybody else is one it can't add to.
 
 To upgrade, download the new one and run `install.sh` again. To remove it, run
 `sudo ./install.sh --uninstall`, which leaves your record where it is.
 
-The charger takes one Bluetooth connection at a time, so pick one machine to do
-the recording. A Pi and a Mac both reaching for it will keep getting in each
-other's way.
+> [!TIP]
+> The charger takes one Bluetooth connection at a time, so pick one machine to
+> do the recording. A Pi and a Mac both reaching for it will keep getting in
+> each other's way.
 
-## On a Mac
+## 💻 On a Mac
 
 The Mac app builds from source for now. You'll need macOS 14, Xcode, Rust, and
 `brew install xcodegen`.
@@ -71,7 +102,7 @@ git grep -l -e 9V73723QAP -e com.secretfader
 The command line tool needs none of that. `make cli` builds it with nothing but
 Rust.
 
-## The Command Line Tool
+## ⌨️ The Command Line Tool
 
 ```sh
 chargedeck watch                     # live telemetry, both channels
@@ -93,7 +124,7 @@ chargedeck compact --keep-traces 90  # fold the duplicate lines away
 file with no battery anywhere near the bench. That is how the byte stuffing bug
 was found and proved.
 
-## Where Things Stand
+## 📡 Where Things Stand
 
 Working. The charger streams live telemetry to the terminal:
 
@@ -135,7 +166,7 @@ chemistry codes, the status codes for discharging, storage and balancing, and
 whether the charger ever says which input it's running from. Those are in
 [docs/unknowns.md](docs/unknowns.md).
 
-## The Record
+## 📒 The Record
 
 Every run is kept: what went in, how long it took, how far apart the cells
 finished, what the internal resistance was. From that come the things a single
@@ -164,7 +195,7 @@ The charger reports no serial number, so which pack is on the clamps is a
 guess from chemistry and cell count, and the guess can be corrected. See
 [docs/history.md](docs/history.md) for the definitions and the file format.
 
-## The Desktop Widget
+## 🖥️ The Desktop Widget
 
 A real macOS widget, added from the desktop gallery like Weather or Calendar.
 See [widget/README.md](widget/README.md).
@@ -186,7 +217,7 @@ The widget shows the glance: state of charge, volts, amps, elapsed, and an
 estimate of what is left. Behind it, Battery Health opens a window with the
 capacity, resistance and balance of a pack plotted over its whole life.
 
-## How It's Put Together
+## 🧩 How It's Put Together
 
 - **`crates/ble`** is the GATT boundary: connect, list, subscribe, write, wait,
   backed by CoreBluetooth on a Mac and BlueZ on a Pi. It also owns the capture
@@ -208,7 +239,7 @@ capacity, resistance and balance of a pack plotted over its whole life.
 The version lives in `Cargo.toml` and nowhere else, so a release is one number
 to change.
 
-## How the Analysis Works
+## 🔍 How the Analysis Works
 
 A charger is a generous target, because lithium chemistry is narrow and nothing
 else on the board looks like it. Two bytes reading between 2.5 and 4.4 volts in
@@ -230,7 +261,7 @@ number that comes out of a guessed map says so on the line it's printed on. The
 whole protocol is provisional right now, and output that doesn't admit what it
 is becomes a remembered fact inside a week.
 
-## Tests
+## 🧪 Tests
 
 ```sh
 make check
@@ -249,7 +280,7 @@ that drops mid charge, a process killed and restarted mid charge, a pack pulled
 off and put straight back on, a laptop that slept for six hours in the middle
 of a charge, and a top up too short to say anything about capacity.
 
-## Next
+## 🚀 Next
 
 More chargers. `crates/ble` and `crates/history` know very little about Ovonic,
 so a new one is mostly a new decoder, and `capture` and `analyze` are the tools
@@ -275,7 +306,7 @@ Beyond that the record gets better on its own: every charge measures the pack
 again, and the time estimates stop guessing after the second complete charge of
 each pack.
 
-## License
+## 📄 License
 
 Chargedeck is free software under the [GNU General Public License](LICENSE),
 version 3 or later. Use it, change it, and pass it on. If you share a version
