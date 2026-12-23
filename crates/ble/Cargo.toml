@@ -13,5 +13,12 @@ futures = "0.3"
 tokio = { version = "1", features = ["rt", "macros", "time"] }
 uuid = "1"
 
+# btleplug talks to BlueZ over D-Bus on Linux. Building libdbus in, rather than
+# linking the system's, is what lets a Mac cross compile the Raspberry Pi
+# binary without a copy of the Pi's own libraries. Nothing here is compiled on
+# macOS.
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus = { version = "0.9", features = ["vendored"] }
+
 [lints]
 workspace = true

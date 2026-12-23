@@ -1,0 +1,26 @@
+[Unit]
+Description=Chargedeck, a record of every charge
+Documentation=https://github.com/secretfader/chargedeck
+Wants=bluetooth.service
+After=bluetooth.service
+
+[Service]
+User=chargedeck
+# BlueZ on Debian lets members of this group use the adapter.
+SupplementaryGroups=bluetooth
+StateDirectory=chargedeck
+ExecStart=/usr/local/bin/chargedeck agent --out /var/lib/chargedeck/state.json
+Restart=on-failure
+RestartSec=10
+# The agent lets go of the charger when it is asked to stop. Killed outright,
+# it leaves the charger holding a dead connection and refusing new ones.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

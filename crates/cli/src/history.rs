@@ -20,12 +20,18 @@ use crate::stamp;
 /// that never sees a reading.
 const GROUP: &str = "9V73723QAP.com.secretfader.chargedeck";
 
+/// Where the Raspberry Pi service keeps its state file.
+///
+/// `packaging/pi/chargedeck.service` names the same path.
+const SERVICE_STATE: &str = "/var/lib/chargedeck/state.json";
+
 /// Where the installed agent keeps its state file.
 ///
 /// Used by the commands that read the record from a terminal, so that
 /// `chargedeck packs` answers about the charger on the bench rather than
-/// about an empty directory next to wherever the shell happens to be. Falls
-/// back to the working directory when the app has never run.
+/// about an empty directory next to wherever the shell happens to be. Looks
+/// for the Mac app's container, then for the Raspberry Pi service, and falls
+/// back to the working directory when neither has ever run.
 pub fn default_state_file() -> String {
     let shared = std::env::var("HOME").map(|home| {
         Path::new(&home)
@@ -35,6 +41,9 @@ pub fn default_state_file() -> String {
     });
     match shared {
         Ok(path) if path.parent().is_some_and(Path::exists) => path.to_string_lossy().into_owned(),
+        _ if Path::new(SERVICE_STATE).parent().is_some_and(Path::exists) => {
+            SERVICE_STATE.to_string()
+        }
         _ => "state.json".to_string(),
     }
 }

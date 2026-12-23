@@ -1,8 +1,8 @@
 //! The host operating system's Bluetooth stack, behind the [`Link`] boundary.
 //!
-//! On this machine that is CoreBluetooth by way of `btleplug`. A Mac has a
-//! perfectly good BLE central in it, so nothing extra needs plugging in to
-//! talk to the charger: no ESP32, no dongle. A dongle only earns its place if
+//! That is CoreBluetooth on a Mac and BlueZ on a Raspberry Pi, both by way of
+//! `btleplug`. Either one has a perfectly good BLE central in it, so nothing
+//! extra needs plugging in to talk to the charger: no ESP32, no dongle. A dongle only earns its place if
 //! the traffic between the vendor app and the charger has to be watched
 //! without joining in, which is a different job from this one.
 //!
@@ -11,7 +11,7 @@
 //! Timing with any authority. The host stack scans, connects and bonds on a
 //! schedule of its own and this file sets no deadlines inside a connection, so
 //! a measured interval between two notifications is the charger's cadence plus
-//! whatever macOS added. Good enough to tell "pushes continuously" from
+//! whatever the operating system added. Good enough to tell "pushes continuously" from
 //! "answers only when asked", not good enough to size a buffer on.
 
 use std::collections::BTreeMap;
@@ -34,6 +34,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long to give service discovery.
 const DISCOVER_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What to check when a scan saw nothing at all, on this operating system.
+#[cfg(target_os = "macos")]
+const NOTHING_SEEN: &str = "Check that the terminal has Bluetooth permission in System Settings, \
+     Privacy and Security";
+#[cfg(not(target_os = "macos"))]
+const NOTHING_SEEN: &str = "Check that Bluetooth is running and switched on: \
+     `systemctl status bluetooth`, then `rfkill list bluetooth`";
 
 /// Why a host Bluetooth operation failed.
 ///
@@ -80,8 +88,7 @@ impl std::fmt::Display for Error {
             Error::NotFound { wanted, seen: 0 } => write!(
                 f,
                 "nothing matching {wanted} answered, and no Bluetooth devices were seen at all. \
-                 Check that the terminal has Bluetooth permission in System Settings, Privacy \
-                 and Security"
+                 {NOTHING_SEEN}"
             ),
             Error::NotFound { wanted, seen } => {
                 write!(
@@ -684,12 +691,12 @@ mod tests {
             wanted: "a charger".to_string(),
             seen: 0,
         };
-        assert!(quiet.to_string().contains("Bluetooth permission"));
+        assert!(quiet.to_string().contains(NOTHING_SEEN));
         let busy = Error::NotFound {
             wanted: "a charger".to_string(),
             seen: 12,
         };
-        assert!(!busy.to_string().contains("Bluetooth permission"));
+        assert!(!busy.to_string().contains(NOTHING_SEEN));
         assert!(busy.to_string().contains("12 devices"));
     }
 }
