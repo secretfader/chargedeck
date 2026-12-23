@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chargedeck: a record of every charge</title>
+<meta name="description" content="Chargedeck reads your LiPo charger over Bluetooth and tracks cell voltage, internal resistance, capacity and cycles for every pack. For macOS and Raspberry Pi. Supports the Ovonic X1 Ultra.">
+<meta property="og:title" content="Chargedeck">
+<meta property="og:description" content="Your charger knows more about your batteries than it tells you.">
+<meta name="color-scheme" content="light dark">
+<style>
+:root {
+  --bg: #f3f5f2; --ink: #17211d; --soft: #53615a; --line: #ccd4cd;
+  --panel: #fbfcfa; --live: #0b7a4b; --bar: #d9e4db;
+  --sans: "Avenir Next", Avenir, "Segoe UI", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #101613; --ink: #e6ede8; --soft: #9aaaa1; --line: #2c3832;
+          --panel: #161e1a; --live: #4fd192; --bar: #24312a; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 1.0625rem/1.6 var(--sans); }
+main, footer { max-width: 68rem; margin: 0 auto; padding: 0 1.5rem; }
+a { color: var(--live); text-underline-offset: .2em; }
+a:focus-visible { outline: 2px solid var(--live); outline-offset: 3px; }
+h1, h2, h3 { line-height: 1.15; text-wrap: balance; margin: 0; }
+h1 { font-size: clamp(2.2rem, 5.5vw, 3.6rem); font-weight: 700; letter-spacing: -.025em; }
+h2 { font-size: 1.7rem; letter-spacing: -.01em; }
+h3 { font-size: 1.15rem; }
+p { margin: 1rem 0 0; max-width: 62ch; }
+section { padding: 3.5rem 0; border-top: 1px solid var(--line); }
+.top { border: 0; padding-top: 2rem; }
+.name { font-weight: 700; margin: 0 0 3rem; }
+.hero, .two { display: grid; gap: 3rem; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); }
+.hero { align-items: center; }
+.hero > *, .two > * { min-width: 0; }
+.machines { margin-top: 2.5rem; }
+.actions { display: flex; flex-wrap: wrap; gap: 1rem 1.5rem; align-items: center; margin-top: 1.75rem; }
+.button { background: var(--ink); color: var(--bg); padding: .7rem 1.2rem; border-radius: 6px; text-decoration: none; font-weight: 600; }
+.reading { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 1.5rem; }
+.row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .25rem 1rem; }
+.state { color: var(--live); font-weight: 600; }
+.volts { font: 600 clamp(2.4rem, 7vw, 3.3rem)/1.1 var(--mono); letter-spacing: -.05em; margin: .75rem 0 1.25rem; }
+.volts small { font-size: .45em; color: var(--soft); letter-spacing: 0; }
+.cells { list-style: none; margin: 0; padding: 0; font: .875rem/1 var(--mono); }
+.cells li { display: grid; grid-template-columns: 1rem 1fr auto; gap: .75rem; align-items: center; padding: .35rem 0; }
+.track { height: .5rem; background: var(--bar); border-radius: 2px; }
+.fill { display: block; height: 100%; background: var(--live); border-radius: 2px; }
+figcaption { margin-top: 1rem; color: var(--soft); font-size: .875rem; }
+pre { font: .875rem/1.6 var(--mono); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 1rem 1.1rem; margin: 1.25rem 0 0; overflow-x: auto; }
+code { font-family: var(--mono); font-size: .9em; }
+.note { color: var(--soft); font-size: .95rem; }
+footer { max-width: 65rem; width: calc(100% - 3rem); border-top: 1px solid var(--line); padding: 2rem 0 4rem; color: var(--soft); font-size: .95rem; }
+</style>
+</head>
+<body>
+<main>
+<section class="top">
+  <p class="name">Chargedeck</p>
+  <div class="hero">
+    <div>
+      <h1>Your charger knows more than it tells you.</h1>
+      <p>Chargedeck listens over Bluetooth and keeps the record: what every cell did, how long the charge took, and whether that pack is still worth flying.</p>
+      <p>It supports the <strong>Ovonic X1 Ultra</strong> out of the box, with other chargers on the way.</p>
+      <div class="actions">
+        <a class="button" href="#pi">Get it for Raspberry Pi</a>
+        <a href="#mac">Build it for Mac</a>
+      </div>
+    </div>
+    <figure class="reading">
+      <div class="row"><strong>Channel A</strong><span class="state">Charging, 41%</span></div>
+      <div class="volts">22.896<small> V at 2.00 A</small></div>
+      <!-- Bars run from 3.79 V to 3.84 V. On a full scale a 22 mV spread is invisible. -->
+      <ol class="cells">
+        <li>1<span class="track"><span class="fill" style="width:60%"></span></span>3.820 V</li>
+        <li>2<span class="track"><span class="fill" style="width:50%"></span></span>3.815 V</li>
+        <li>3<span class="track"><span class="fill" style="width:40%"></span></span>3.810 V</li>
+        <li>4<span class="track"><span class="fill" style="width:36%"></span></span>3.808 V</li>
+        <li>5<span class="track"><span class="fill" style="width:80%"></span></span>3.830 V</li>
+        <li>6<span class="track"><span class="fill" style="width:46%"></span></span>3.813 V</li>
+      </ol>
+      <figcaption>A real reading, from a 1050 mAh 6S LiHV pack four minutes into a charge. The cells are 22 mV apart, and the bars are zoomed in to show it.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section>
+  <div class="two">
+    <div>
+      <h2>Know Which Pack Is Getting Tired</h2>
+      <p>One charge doesn't tell you much. Thirty of them do. Chargedeck works out what a pack really holds as you charge it, then sets that beside the rating on the label, the internal resistance, and how far apart the cells finish.</p>
+      <p>Cycles are counted by the charge that went in, so twenty top ups from 80% are four cycles of wear and not twenty.</p>
+    </div>
+    <div>
+<pre>$ chargedeck packs
+
+Tattu R-Line 1050  (lihv-6s)
+  23 charge(s), 18.4 full cycle(s)
+  holds about 978 mAh
+    (93% of the 1050 mAh rating)
+  14.8 mohm a cell, from 12.1, rising</pre>
+      <p class="note">An example of the report. Your packs show up on their own the first time you charge them.</p>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Pick the Machine That Stays Near Your Charger</h2>
+  <p>Both use the Bluetooth radio they already have, and both keep the record on your own hardware. There's no account and no cloud. The charger takes one connection at a time, so let one machine do the recording.</p>
+  <div class="two machines">
+    <div id="pi">
+      <h3>Raspberry Pi</h3>
+      <p>A small service that starts at boot and keeps recording after you close the laptop. It's built for a Pi 3, Zero 2 W, or newer, with Raspberry Pi OS 11 or later.</p>
+<pre>curl -LO https://github.com/secretfader/chargedeck/releases/latest/download/chargedeck-pi-arm64.tar.gz
+tar xzf chargedeck-pi-arm64.tar.gz
+cd chargedeck-pi-arm64
+sudo ./install.sh</pre>
+      <p class="note">On a 32 bit system, use <a href="https://github.com/secretfader/chargedeck/releases/latest/download/chargedeck-pi-armv7.tar.gz">the armv7 download</a>. <code>getconf LONG_BIT</code> tells you which you have.</p>
+    </div>
+    <div id="mac">
+      <h3>Mac</h3>
+      <p>A menu bar app and a desktop widget, with the time left on the charge and a health history for every pack. Needs macOS 14 or later.</p>
+<pre>git clone https://github.com/secretfader/chargedeck.git
+cd chargedeck
+make install</pre>
+      <p class="note">The Mac app builds from source for now, with Xcode, Rust and xcodegen. <a href="https://github.com/secretfader/chargedeck#on-a-mac">Read how to sign it as your own</a> before you run that.</p>
+    </div>
+  </div>
+</section>
+
+<section>
+  <h2>Have a Different Charger?</h2>
+  <p>The X1 Ultra's protocol wasn't written down anywhere, so Chargedeck comes with the tools that worked it out: one records the Bluetooth traffic, another tells you which bytes look like cell voltages. <a href="https://github.com/secretfader/chargedeck/blob/main/docs/protocol.md">Everything learned so far is published</a>, and a capture from your charger is the best way to help add the next one.</p>
+</section>
+</main>
+<footer>
+  <a href="https://github.com/secretfader/chargedeck">Source on GitHub</a>
+  <p>An independent project, not made by or affiliated with Ovonic. Don't leave lithium packs charging unattended, no matter what's watching them.</p>
+</footer>
+</body>
+</html>
