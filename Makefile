@@ -111,7 +111,7 @@ target/pi/%.tar.gz: FORCE
 	cargo zigbuild --release --locked -p chargedeck-cli --target $(TRIPLE).2.31
 	mkdir -p target/pi/$*
 	install -m 0755 target/$(TRIPLE)/release/chargedeck packaging/pi/install.sh target/pi/$*/
-	install -m 0644 packaging/pi/chargedeck.service target/pi/$*/
+	install -m 0644 packaging/pi/chargedeck.service LICENSE target/pi/$*/
 	COPYFILE_DISABLE=1 tar --no-xattrs --uid 0 --gid 0 -czf $@ -C target/pi $*
 
 .PHONY: FORCE

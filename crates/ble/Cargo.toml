@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+license.workspace = true
 publish.workspace = true
 description = "The GATT boundary chargedeck talks to a charger through, and a host backed implementation of it"
 

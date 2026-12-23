@@ -7,9 +7,8 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 repository = "https://github.com/secretfader/chargedeck"
-# No license field, deliberately. Nothing here is published, so by default it
-# grants nobody any rights. Adding an SPDX expression would publish a grant to
-# everyone who ends up with a copy. Decide that before adding one back.
+license = "GPL-3.0-or-later"
+# Kept off crates.io. The downloads and the source are the release.
 publish = false
 
 [workspace.dependencies]

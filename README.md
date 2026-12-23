@@ -274,3 +274,10 @@ chargedeck capture captures/09-discharge.txt --seconds 900 \
 Beyond that the record gets better on its own: every charge measures the pack
 again, and the time estimates stop guessing after the second complete charge of
 each pack.
+
+## License
+
+Chargedeck is free software under the [GNU General Public License](LICENSE),
+version 3 or later. Use it, change it, and pass it on. If you share a version
+you've changed, share the source for it too, so the next pilot gets the same
+deal you did.
