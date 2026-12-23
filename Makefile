@@ -42,8 +42,16 @@ cli:  ## Build the command line tool
 	cargo build --release
 	@echo "built target/release/chargedeck"
 
+# xcodegen refuses to write the project unless every file it names is already
+# there, and this one is built rather than committed. Without this a fresh
+# clone cannot build the app at all.
+.PHONY: agent
+agent: cli
+	mkdir -p widget/Agent
+	cp -f target/release/chargedeck widget/Agent/chargedeck
+
 .PHONY: app
-app: cli  ## Build Chargedeck.app, the menu bar app and widget
+app: agent  ## Build Chargedeck.app, the menu bar app and widget
 	cd widget && xcodegen generate
 	cd widget && xcodebuild \
 		-project Chargedeck.xcodeproj \
@@ -57,7 +65,7 @@ app: cli  ## Build Chargedeck.app, the menu bar app and widget
 	@echo "built widget/build/Build/Products/$(CONFIG)/Chargedeck.app"
 
 .PHONY: phone
-phone:  ## Build the iOS companion for the simulator
+phone: agent  ## Build the iOS companion for the simulator
 	cd widget && xcodegen generate
 	cd widget && xcodebuild \
 		-project Chargedeck.xcodeproj \
@@ -87,6 +95,27 @@ install: app  ## Build and install into /Applications, then launch it
 	open /Applications/Chargedeck.app
 	@echo
 	@echo "Installed. Add the widget from the desktop: right click, Edit Widgets."
+
+# Pinned to glibc 2.31 so one build runs on Raspberry Pi OS 11 and later.
+# Needs zig, cargo-zigbuild and the two rustup targets; no Pi and no Docker.
+.PHONY: pi
+pi: target/pi/chargedeck-pi-arm64.tar.gz target/pi/chargedeck-pi-armv7.tar.gz  ## Package the Raspberry Pi downloads into target/pi/
+	cd target/pi && shasum -a 256 *.tar.gz > SHA256SUMS
+	@ls -lh target/pi/*.tar.gz
+
+target/pi/chargedeck-pi-arm64.tar.gz: TRIPLE := aarch64-unknown-linux-gnu
+target/pi/chargedeck-pi-armv7.tar.gz: TRIPLE := armv7-unknown-linux-gnueabihf
+
+# FORCE because cargo knows what is out of date and make does not.
+target/pi/%.tar.gz: FORCE
+	cargo zigbuild --release --locked -p chargedeck-cli --target $(TRIPLE).2.31
+	mkdir -p target/pi/$*
+	install -m 0755 target/$(TRIPLE)/release/chargedeck packaging/pi/install.sh target/pi/$*/
+	install -m 0644 packaging/pi/chargedeck.service target/pi/$*/
+	COPYFILE_DISABLE=1 tar --no-xattrs --uid 0 --gid 0 -czf $@ -C target/pi $*
+
+.PHONY: FORCE
+FORCE:
 
 .PHONY: watch
 watch: cli  ## Watch the charger in the terminal
