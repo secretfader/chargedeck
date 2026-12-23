@@ -11,7 +11,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/reading-dark.png">
   <img src="docs/images/reading-light.png" width="720" alt="A 6S LiHV pack charging at 22.896 volts and 2 amps, 41% full, with all six cells between 3.808 and 3.830 volts">
-</picture>
+</picture><br><br>
 
 <sub>A real reading, four minutes into a charge. The cells are 22 mV apart, and the bars are zoomed in to show it.</sub>
 
