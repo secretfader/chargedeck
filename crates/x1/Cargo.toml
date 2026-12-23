@@ -7,8 +7,5 @@ repository.workspace = true
 publish.workspace = true
 description = "Framing, field analysis and telemetry decoding for the Ovonic X1 Ultra"
 
-[dependencies]
-chargedeck-ble.workspace = true
-
 [lints]
 workspace = true
