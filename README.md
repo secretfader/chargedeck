@@ -1,26 +1,57 @@
 # chargedeck
 
-Track an Ovonic X1 Ultra over Bluetooth, from the laptop you already have.
+Your charger knows a lot more about your batteries than it ever tells you.
+Chargedeck listens to it over Bluetooth and keeps the record: what every cell
+did, how long it took, and whether that pack is still worth flying.
 
-The charger ships with a Bluetooth module and a phone app, and it reports a lot
-more than the front panel can show you: per cell voltages, internal resistance
-per cell, and a finish alert. None of that is written down anywhere. There's no
-protocol document, no vendor API, and no third party description of this
-model's wire format, so chargedeck is built to work the protocol out first and
-then use it.
+It supports the Ovonic X1 Ultra out of the box, with other chargers on the way.
+It runs as a menu bar app and desktop widget on your Mac, or as a small service
+on a Raspberry Pi that keeps recording after you close the laptop. Either one
+uses the Bluetooth radio it already has, so there's nothing else to buy.
 
-No extra hardware. Your Mac's own Bluetooth radio is the central, the same way
-`slate-probe` drives a Hero 13 from a laptop. You don't need an ESP32-C3 or a
-C5 plugged in. An ESP32 only earns a place here later, if you want a logger
-that keeps running after you close the lid, and a sniffer only matters if we
-end up needing to watch the phone app's own traffic from outside.
+Chargedeck is an independent project. It isn't made by or affiliated with
+Ovonic. It's also no substitute for being in the room: don't leave lithium
+packs charging unattended, no matter what's watching them.
 
-## Getting It Running
+## On a Raspberry Pi
+
+It's built for a Pi 3, a Zero 2 W, or newer, with Raspberry Pi OS 11 or later.
+Run `getconf LONG_BIT` if you're not sure which download you need: `arm64` is
+for 64 bit systems and `armv7` is for 32 bit.
+
+```sh
+curl -LO https://github.com/secretfader/chargedeck/releases/latest/download/chargedeck-pi-arm64.tar.gz
+tar xzf chargedeck-pi-arm64.tar.gz
+cd chargedeck-pi-arm64
+sudo ./install.sh
+```
+
+That installs the service, starts it, and brings it back after a reboot. Then:
+
+```sh
+journalctl -u chargedeck -f                  # what it's doing right now
+chargedeck packs                             # your packs and their health
+sudo -u chargedeck chargedeck pack rate lihv-6s 1050
+```
+
+The last one runs as the `chargedeck` user on purpose. The service owns the
+record, and a file rewritten by anybody else is one it can't add to.
+
+To upgrade, download the new one and run `install.sh` again. To remove it, run
+`sudo ./install.sh --uninstall`, which leaves your record where it is.
+
+The charger takes one Bluetooth connection at a time, so pick one machine to do
+the recording. A Pi and a Mac both reaching for it will keep getting in each
+other's way.
+
+## On a Mac
+
+The Mac app builds from source for now. You'll need macOS 14, Xcode, Rust, and
+`brew install xcodegen`.
 
 ```sh
 make install     # build everything, install the app, launch it
 make watch       # or just watch the charger in the terminal
-make check       # format, lint, 77 tests, no hardware needed
 make             # list every target
 ```
 
@@ -28,8 +59,17 @@ make             # list every target
 desktop: right click the desktop, choose Edit Widgets, find Chargedeck, and
 drag the size you want.
 
-The version lives in `Cargo.toml` and nowhere else; the Makefile feeds it to
-the app, so a release is one number to change.
+The app is signed, and the signing details in this repository are mine. To
+build it under your own Apple developer account, swap the team `9V73723QAP` and
+the `com.secretfader` prefix for yours in every file this lists. The app, the
+widget and the agent find each other through that name, so they have to agree:
+
+```sh
+git grep -l -e 9V73723QAP -e com.secretfader
+```
+
+The command line tool needs none of that. `make cli` builds it with nothing but
+Rust.
 
 ## The Command Line Tool
 
@@ -58,9 +98,11 @@ was found and proved.
 Working. The charger streams live telemetry to the terminal:
 
 ```text
-[   7.471]  in 27.43 V
-  ch1 idle  0.000 V  0.00 A  0.0 W  0 mAh  29.0 C  LiPo
-    target 4.205 V at 2.00 A
+[ 179.608]  in 27.41 V 51 W
+  ch A charging  22.896 V  6S  2.00 A  45 W  139 mAh  4:22  27.0 C  41%  LiHV
+    cells 3.820 3.815 3.810 3.808 3.830 3.813  spread 22 mV
+    resistance 15.1 15.7 13.6 14.6 18.7 13.6 mOhm
+    target 4.255 V at 2.00 A
 ```
 
 The protocol came out of the vendor's own Android app and then got confirmed
@@ -88,9 +130,9 @@ charger reports software version 1.0.4, matching the firmware the vendor
 publishes for this model; it reports 2 channels and 6 balance ports, matching a
 dual 1S-6S charger; and it reports a 16000 mA ceiling, matching its rated 16 A.
 
-What's left is the stuff you can only learn with a pack on charge: the
-chemistry codes, the operating status codes past "idle", and the units on five
-counters that all read zero when nothing's happening. Those are in
+What's left is the stuff you can only learn at the bench: the rest of the
+chemistry codes, the status codes for discharging, storage and balancing, and
+whether the charger ever says which input it's running from. Those are in
 [docs/unknowns.md](docs/unknowns.md).
 
 ## The Record
@@ -147,7 +189,8 @@ capacity, resistance and balance of a pack plotted over its whole life.
 ## How It's Put Together
 
 - **`crates/ble`** is the GATT boundary: connect, list, subscribe, write, wait,
-  backed by CoreBluetooth. It also owns the capture file format.
+  backed by CoreBluetooth on a Mac and BlueZ on a Pi. It also owns the capture
+  file format.
 - **`crates/x1`** is sans-IO. It opens no radio and reads no clock. `ovonic` is
   the protocol, `telemetry` is the output shape, and `frame` and `analyze` are
   the tools that worked the protocol out, kept because the job isn't quite
@@ -156,7 +199,14 @@ capacity, resistance and balance of a pack plotted over its whole life.
   of readings into charge sessions, decides which pack a session belongs to,
   and reduces months of them to capacity, cycles and a time estimate.
 - **`crates/cli`** is the `chargedeck` binary and everything it prints.
-- **`widget/`** is the menu bar app and the desktop widget.
+- **`widget/`** is the menu bar app, the desktop widget, and an iPhone
+  companion that's still early.
+- **`packaging/pi/`** is the service and installer in the Raspberry Pi download,
+  which `make pi` builds.
+- **`site/`** is the project's web page, one file with no build step.
+
+The version lives in `Cargo.toml` and nowhere else, so a release is one number
+to change.
 
 ## How the Analysis Works
 
@@ -186,7 +236,7 @@ is becomes a remembered fact inside a week.
 make check
 ```
 
-150 tests, no hardware needed. The ones worth knowing about are pinned to
+No hardware needed. The ones worth knowing about are pinned to
 frames the charger actually sent, rather than to my reading of the decompiled
 app, and several exist because they caught real bugs: a frame one byte longer
 than its length claimed, a power field read as a current that printed 0.04 A
@@ -201,7 +251,12 @@ of a charge, and a top up too short to say anything about capacity.
 
 ## Next
 
-Two captures would close most of what is still open, and both are a few minutes
+More chargers. `crates/ble` and `crates/history` know very little about Ovonic,
+so a new one is mostly a new decoder, and `capture` and `analyze` are the tools
+for writing it. If you've got a charger with Bluetooth and some patience, a
+capture from it is the most useful thing you can send.
+
+On the X1 Ultra, two captures would close most of what is still open, and both are a few minutes
 at the bench.
 
 A discharge run names the status codes for discharging, storage and balancing,
