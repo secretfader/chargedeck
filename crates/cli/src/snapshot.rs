@@ -79,7 +79,8 @@ impl Session {
 
         match Self::handshake(link).await {
             Ok(session) => Ok(session),
-            Err((mut link, error)) => {
+            Err(failed) => {
+                let (mut link, error) = *failed;
                 // Let go whatever happened, so a failed handshake does not
                 // leave the phone app locked out until this process exits.
                 link.disconnect().await.ok();
@@ -89,16 +90,19 @@ impl Session {
     }
 
     /// The part after connecting, which hands the link back when it fails.
+    ///
+    /// Boxed because the link is large and every caller would otherwise carry
+    /// room for it in the ordinary case where nothing went wrong.
     async fn handshake(
         mut link: chargedeck_ble::HostLink,
-    ) -> Result<Self, (chargedeck_ble::HostLink, String)> {
+    ) -> Result<Self, Box<(chargedeck_ble::HostLink, String)>> {
         let device = link.name().await;
         if let Err(error) = link.subscribe_all().await {
-            return Err((link, error.to_string()));
+            return Err(Box::new((link, error.to_string())));
         }
         let write_to = match chargedeck_ble::capture::parse_uuid("FFF2") {
             Ok(uuid) => uuid,
-            Err(error) => return Err((link, error)),
+            Err(error) => return Err(Box::new((link, error))),
         };
 
         let mut session = Session {
@@ -112,10 +116,10 @@ impl Session {
         let mut scratch = Sample::default();
         for frame in [ovonic::password(), ovonic::system_info()] {
             if let Err(error) = session.link.write(&session.write_to, &frame).await {
-                return Err((session.link, error.to_string()));
+                return Err(Box::new((session.link, error.to_string())));
             }
             if let Err(error) = session.drain(&mut scratch, HANDSHAKE_WAIT).await {
-                return Err((session.link, error));
+                return Err(Box::new((session.link, error)));
             }
         }
         session.info = scratch.info;

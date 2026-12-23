@@ -6,7 +6,6 @@ members = ["crates/ble", "crates/x1", "crates/history", "crates/cli"]
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
-description = "Track an Ovonic X1 Ultra charger over Bluetooth"
 repository = "https://github.com/secretfader/chargedeck"
 # No license field, deliberately. Nothing here is published, so by default it
 # grants nobody any rights. Adding an SPDX expression would publish a grant to

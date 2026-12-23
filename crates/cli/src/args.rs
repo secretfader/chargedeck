@@ -320,12 +320,14 @@ OPTIONS:
     --all                 With scan, print every device rather than likely ones.
     --trace               Print every byte written and received.
     -h, --help            This text.
+    -V, --version         Which version this is.
 
 START HERE:
     chargedeck scan
 If the charger does not appear, nothing else will work, and the problem is
-either that it is not advertising or that this terminal has no Bluetooth
-permission in System Settings, Privacy and Security.
+either that it is not advertising or that this program cannot use Bluetooth.
+On a Mac, allow the terminal in System Settings, Privacy and Security. On a
+Raspberry Pi, check `systemctl status bluetooth`.
 ";
 
 /// Parse the command line.

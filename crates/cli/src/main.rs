@@ -14,10 +14,10 @@
 //! chargedeck watch                     use what we now know
 //! ```
 //!
-//! No extra hardware. The Mac's own Bluetooth radio is the central, so there
-//! is nothing to plug in and nothing to flash. An ESP32 would only earn a
-//! place here for a logger that runs without the laptop, and a sniffer dongle
-//! only if the phone app's own traffic has to be watched from outside.
+//! No extra hardware. The Bluetooth radio in a Mac or a Raspberry Pi is the
+//! central, so there is nothing to plug in and nothing to flash. A sniffer
+//! dongle would only earn a place here if the phone app's own traffic had to
+//! be watched from outside.
 //!
 //! Every reading produced by a guessed field map says so on the line it is
 //! printed on. On a protocol this provisional, output that does not admit what
@@ -86,6 +86,13 @@ const HOLD_POLL: Duration = Duration::from_secs(3);
 /// so is the honest answer.
 const FAILURES_BEFORE_REPORTING: u32 = 3;
 
+/// How long a reading may take to finish once the agent is asked to stop.
+///
+/// Long enough to finish connecting and reading, so that the link is closed
+/// properly. A scan that is finding nothing is cut off instead, because it
+/// holds no link and there is nothing to be tidy about.
+const STOP_GRACE: Duration = Duration::from_secs(8);
+
 /// How long to wait for an answer to each handshake frame.
 ///
 /// The password reply came back in 300 ms and system information in 130 ms,
@@ -122,6 +129,11 @@ const READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
+    if matches!(std::env::args().nth(1).as_deref(), Some("-V" | "--version")) {
+        println!("chargedeck {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+
     let options = match args::parse(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(message) => {
@@ -1023,9 +1035,24 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
     // What the last written reading said each channel was doing, so that a
     // change can be told from the numbers merely moving.
     let mut last_shape: Option<Vec<(u8, String, bool)>> = None;
+    // One listener for the whole run. A fresh one for each wait only hears
+    // signals sent during that wait, so a stop that arrived during a reading
+    // was lost, and the agent ran on until something killed it.
+    let mut stop = std::pin::pin!(stop_requested());
+    let mut stopping = false;
 
     loop {
-        let outcome = read_once(options, &mut held).await;
+        let outcome = {
+            let mut read = std::pin::pin!(read_once(options, &mut held));
+            tokio::select! {
+                outcome = &mut read => Some(outcome),
+                _ = &mut stop => {
+                    stopping = true;
+                    tokio::time::timeout(STOP_GRACE, read).await.ok()
+                }
+            }
+        };
+        let Some(outcome) = outcome else { break };
 
         match &outcome {
             Ok(sample) => {
@@ -1117,6 +1144,10 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
             }
         }
 
+        if stopping {
+            break;
+        }
+
         // Poll fast enough to keep a held link alive, or wait out the whole
         // interval when there is no link to keep.
         let wait = if held.is_some() {
@@ -1126,16 +1157,16 @@ async fn agent(options: &Options, out: &str) -> Result<(), String> {
         };
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
-            _ = stop_requested() => {
-                if let Some(session) = held.take() {
-                    session.close().await;
-                }
-                println!();
-                println!("Stopping after {passes} good pass(es) and {failures} failure(s).");
-                return Ok(());
-            }
+            _ = &mut stop => break,
         }
     }
+
+    if let Some(session) = held.take() {
+        session.close().await;
+    }
+    println!();
+    println!("Stopping after {passes} good pass(es) and {failures} failure(s).");
+    Ok(())
 }
 
 /// Wait for either of the signals that mean stop.
